@@ -1,6 +1,7 @@
 package app
 
 import (
+	"fmt"
 	"strings"
 	"time"
 
@@ -63,6 +64,8 @@ func (a *app) albumPage(c *ui.Context) {
 	a.trackRows(c, d.album.Songs, false, func(c *ui.Context) { a.albumHeader(c, d.album) })
 }
 
+const albumActionIconSize = 20
+
 func (a *app) albumHeader(c *ui.Context, al *qqmusic.AlbumProfile) {
 	p := a.pal
 	ui.Row(c).Gap(28).AlignItems(ui.End).Padding(0, 0, 26, 0).Children(func() {
@@ -72,18 +75,50 @@ func (a *app) albumHeader(c *ui.Context, al *qqmusic.AlbumProfile) {
 		ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(8).Children(func() {
 			ui.Text(c, "专辑").FontSize(12).FontWeight(600).TextColor(p.accent)
 			ui.Text(c, al.Name).FontSize(30).FontWeight(800).LetterSpacing(-0.6).MaxLines(2).LineHeight(1.2)
-			a.albumMetaRow(c, al)
+			a.albumMetadata(c, al)
 			a.collectionDescription(c, al.Description)
-			ui.Row(c).Gap(10).Margin(10, 0, 0, 0).Children(func() {
+			ui.Row(c).Gap(10).AlignItems(ui.Center).Margin(10, 0, 0, 0).Children(func() {
 				if pillButton(c.Key("play"), iconPlay, "播放", p.accent, p.onAccent).Clicked() {
 					if a.pl.Shuffle() {
 						a.pl.ToggleShuffle()
 					}
 					a.pl.PlayQueue(al.Songs, firstPlayable(al.Songs))
 				}
-				a.albumLikeButton(c, al)
+				// Adjacent hit areas keep the icons close without shrinking either target.
+				ui.Row(c.Key("album-icon-actions")).AlignItems(ui.Center).Children(func() {
+					a.albumLikeButton(c, al)
+					a.releaseInfoButton(c, al.Company)
+				})
 			})
 		})
+	})
+}
+
+func albumIconButton(c *ui.Context, icon *ui.SVG, color ui.Color, label string, iconY float32) ui.Element {
+	b := roundButton(c, albumActionIconSize, color, label).Size(40, 44).Shrink(0)
+	b.Children(func() {
+		ui.Icon(c, icon).Size(albumActionIconSize, albumActionIconSize).Translate(0, iconY)
+	})
+	return b
+}
+
+func (a *app) albumMetadata(c *ui.Context, al *qqmusic.AlbumProfile) {
+	p := a.pal
+	meta := fmt.Sprintf("%d 首", len(al.Songs))
+	if al.PublishTime > 0 {
+		meta = time.UnixMilli(al.PublishTime).Format("2006-01-02") + " · " + meta
+	}
+	if len(al.Artists) > 0 {
+		meta = " · " + meta
+	}
+	ui.RichText(c.Key("album-meta")).Shrink(1).MinWidth(0).FontSize(13).TextColor(p.muted).Children(func() {
+		for i, ar := range al.Artists {
+			if i > 0 {
+				ui.Text(c, ", ")
+			}
+			a.link(c.Key(i), ar.Name, p.muted, p.text, route{page: pageArtist, id: ar.ID})
+		}
+		ui.Text(c, meta)
 	})
 }
 

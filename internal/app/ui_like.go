@@ -219,7 +219,7 @@ func (a *app) albumLikeButton(c *ui.Context, al *qqmusic.AlbumProfile) {
 		if d.likeLoading {
 			label = "正在读取专辑收藏状态"
 		}
-		iconButton(c.Key("like-album"), iconReload, 20, a.pal.muted, label).Disabled(d.likeLoading).
+		albumIconButton(c.Key("like-album"), iconReload, a.pal.muted, label, 0).Disabled(d.likeLoading).
 			OnClick(func() { a.loadAlbumLike(d) })
 		return
 	}
@@ -227,7 +227,8 @@ func (a *app) albumLikeButton(c *ui.Context, al *qqmusic.AlbumProfile) {
 	if a.profile != nil && d.likeUID == a.profile.UserID && d.likeKnown && d.liked {
 		icon, label, color = iconHeartFill, "取消收藏专辑", radixRed(a.pal.dark, 9)
 	}
-	iconButton(c.Key("like-album"), icon, 20, color, label).Disabled(d.likeLoading).
+	// The heart carries more visual weight above its center.
+	albumIconButton(c.Key("like-album"), icon, color, label, 1).Disabled(d.likeLoading).
 		OnClick(func() { a.toggleAlbumLike(d) })
 }
 

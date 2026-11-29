@@ -11,7 +11,7 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-// Hovering or clicking the metadata info icon reveals long or multi-line notices without shifting tracks, short single-line notices render inline, and changes reset any open popover.
+// Hover or click reveals the release notice without shifting tracks, and a new notice dismisses the old popover.
 func TestAlbumReleaseInfoHover(t *testing.T) {
 	switch runtime.GOOS {
 	case "windows", "darwin", "linux":
@@ -21,6 +21,7 @@ func TestAlbumReleaseInfoHover(t *testing.T) {
 	const notice = "(P) 2020(5,7),2021(2-4,11),2022(1,6,8,10,12,14) Sony Music Labels Inc. / 2019(9,13) Sony Music Entertainment (Japan) Inc."
 	a := descriptionApp(pageAlbum, "")
 	album := a.albums[8].album
+	album.MID = "test-album"
 	album.Songs = album.Songs[:1]
 	tt := ui.NewTester(a.view, 900, 650)
 	tt.Frame()
@@ -73,22 +74,19 @@ func TestAlbumReleaseInfoHover(t *testing.T) {
 	if !open() {
 		t.Fatal("click inside the panel dismissed it")
 	}
-	// Short single-line release info renders directly inline and dismisses any prior popover.
+	// Changing the notice closes the previous popover without moving the button.
 	album.Company = "独立发行"
 	tt.Frame()
 	if open() {
 		t.Fatal("changing album release info left the previous popover open")
 	}
-	if _, ok := tt.Find("发行信息"); ok {
-		t.Fatal("short single-line release notice showed a redundant info icon")
+	if got := descriptionBox(t, tt, "发行信息"); got != button {
+		t.Fatalf("the button moved when release information changed: %+v -> %+v", button, got)
 	}
-	if !tt.HasText("独立发行") {
-		t.Fatal("short single-line release notice did not render inline")
+	if tt.HasText("独立发行") {
+		t.Fatal("short release notice was visible without opening the popover")
 	}
-	if tt.FramePending() {
-		t.Fatal("inline release notice kept requesting idle frames")
-	}
-	// Short multi-line notices still use a compact popover on demand.
+	// A short multi-line notice still uses a compact popover.
 	album.Company = "独立发行\n版权所有"
 	tt.Frame()
 	if err := tt.Click("发行信息"); err != nil {
@@ -111,47 +109,101 @@ func TestAlbumReleaseInfoHover(t *testing.T) {
 	if open() {
 		t.Fatal("outside click did not dismiss the panel")
 	}
+	album.Company = "  \r\n "
+	tt.Frame()
+	if _, ok := tt.Find("发行信息"); ok {
+		t.Fatal("blank release information kept the button visible")
+	}
 }
 
-// Single-line release info displays inline when it fits in the metadata row and collapses to the info icon when space is tight.
-func TestAlbumReleaseInfoAdaptive(t *testing.T) {
+// The info action shares the heart's size and row, even when a short company name would fit inline.
+func TestAlbumReleaseInfoActionLayout(t *testing.T) {
 	switch runtime.GOOS {
 	case "windows", "darwin", "linux":
 	default:
 		t.Skip("desktop album page")
 	}
 	const company = "Sony Music Entertainment (Japan) Inc."
+	for _, tc := range []struct {
+		name, description string
+		width             int
+	}{
+		{"wide", "每一首歌，都记录着一段旅程。", 1200},
+		{"narrow", "", 760},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const height = 650
+			a := descriptionApp(pageAlbum, tc.description)
+			a.albums[8].album.MID = "test-album"
+			a.albums[8].album.Company = company
+
+			tt := ui.NewTester(a.view, tc.width, height)
+			tt.Frame()
+			favorite := descriptionBox(t, tt, "收藏专辑")
+			info := descriptionBox(t, tt, "发行信息")
+			if info.W != favorite.W || info.H != favorite.H || info.Y != favorite.Y ||
+				info.W < 40 || info.H < 44 || info.X != favorite.X+favorite.W {
+				t.Fatalf("info action did not align next to the heart: info=%+v heart=%+v", info, favorite)
+			}
+			if tt.HasText(company) {
+				t.Fatal("closed album page displayed the company inline")
+			}
+			if err := tt.Click("发行信息"); err != nil {
+				t.Fatal(err)
+			}
+			panel := descriptionBox(t, tt, "发行信息详情")
+			if panel.Y < info.Y+info.H || panel.X < 0 || panel.X+panel.W > float32(tc.width) || panel.Y+panel.H > height {
+				t.Fatalf("release info popover should open below the button, within the window: %+v", panel)
+			}
+			if !tt.HasText(company) {
+				t.Fatal("opening release information did not reveal the company")
+			}
+			tt.Advance(time.Second)
+			if tt.FramePending() {
+				t.Fatal("album page kept requesting idle frames")
+			}
+		})
+	}
+}
+
+func TestAlbumReleaseInfoTouch(t *testing.T) {
+	switch runtime.GOOS {
+	case "windows", "darwin", "linux":
+	default:
+		t.Skip("desktop album page")
+	}
 	a := descriptionApp(pageAlbum, "")
-	a.albums[8].album.PublishTime = time.Date(2024, 5, 1, 0, 0, 0, 0, time.UTC).UnixMilli()
-	a.albums[8].album.Company = company
-
-	wide := ui.NewTester(a.view, 1200, 650)
-	wide.Frame()
-	if !wide.HasText(company) {
-		t.Fatal("fitting release notice was not displayed inline on a wide window")
-	}
-	if _, ok := wide.Find("发行信息"); ok {
-		t.Fatal("fitting release notice showed a redundant info icon on a wide window")
-	}
-	wide.Advance(time.Second)
-	if wide.FramePending() {
-		t.Fatal("wide album page kept requesting idle frames")
+	a.albums[8].album.MID = "test-album"
+	a.albums[8].album.Company = "Sony Music Entertainment (Japan) Inc."
+	tt := ui.NewTester(a.view, 900, 650)
+	tt.Frame()
+	button := descriptionBox(t, tt, "发行信息")
+	open := func() bool { _, shown := tt.Find("发行信息详情"); return shown }
+	tap := func(x, y float32) {
+		tt.FingerDown(x, y)
+		tt.FingerUp(x, y)
 	}
 
-	narrow := ui.NewTester(a.view, 760, 650)
-	narrow.Frame()
-	if narrow.HasText(company) {
-		t.Fatal("overflowing release notice stayed inline on a narrow window")
+	// Tap the edge nearest the heart, inside the info action but outside the glyph.
+	x, y := button.X+2, button.Y+button.H/2
+	tap(x, y)
+	tt.Advance(2 * time.Second)
+	if !open() {
+		t.Fatal("touch release closed the popover before it could be read")
 	}
-	if err := narrow.Click("发行信息"); err != nil {
-		t.Fatal(err)
+	tap(x, y)
+	if open() {
+		t.Fatal("tapping the open info action did not dismiss it")
 	}
-	if _, ok := narrow.Find(company); !ok {
-		t.Fatal("clicking the narrow-window info icon did not reveal the release notice")
+	tap(x, y)
+	clear := descriptionBox(t, tt, "发行信息详情")
+	tap(clear.X+clear.W/2, clear.Y+16)
+	if !open() {
+		t.Fatal("tapping inside the popover dismissed it")
 	}
-	narrow.Advance(time.Second)
-	if narrow.FramePending() {
-		t.Fatal("narrow album page kept requesting idle frames")
+	tap(20, 500)
+	if open() {
+		t.Fatal("tapping outside the popover did not dismiss it")
 	}
 }
 
@@ -192,7 +244,7 @@ func TestReleaseInfoKeyboard(t *testing.T) {
 	}
 }
 
-// With NM_FRAMES set, saves album release info frames for short inline, short popover, and long notices in both light and dark appearances.
+// With NM_FRAMES set, saves the album info button and popover in both light and dark appearances.
 func TestAlbumReleaseInfoFrames(t *testing.T) {
 	dir := os.Getenv("NM_FRAMES")
 	if dir == "" {
@@ -206,14 +258,15 @@ func TestAlbumReleaseInfoFrames(t *testing.T) {
 		name, company string
 		open          bool
 	}{
-		{"short-inline", "环球唱片", false},
+		{"short-closed", "环球唱片", false},
 		{"closed", longNotice, false},
-		{"short-open", "独立发行\n版权所有", true},
+		{"short-open", "环球唱片", true},
 		{"long-open", longNotice, true},
 	} {
 		for _, dark := range []bool{false, true} {
 			a := descriptionApp(pageAlbum, "每一首歌，都记录着一段旅程。")
 			a.albums[8].album.PublishTime = time.Date(2024, 5, 1, 0, 0, 0, 0, time.UTC).UnixMilli()
+			a.albums[8].album.MID = "test-album"
 			a.albums[8].album.Company = scene.company
 			tt := ui.NewTester(a.view, 960, 620)
 			tt.SetDark(dark)
