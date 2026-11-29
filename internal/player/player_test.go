@@ -7,9 +7,11 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -95,6 +97,7 @@ func TestQueueReusesCachedQualityFallback(t *testing.T) {
 
 	p.PlayQueue([]qqmusic.Track{{ID: 1, Duration: 5000}, {ID: 2, Duration: 5000}}, 0)
 	load(1)
+	p.playing = true // Simulate a natural end while playing.
 	p.ended()
 	load(2)
 	p.Prev()
@@ -102,6 +105,7 @@ func TestQueueReusesCachedQualityFallback(t *testing.T) {
 	if got := downloads.Load(); got != 2 || p.buffering() {
 		t.Errorf("Prev used %d total audio downloads, buffering=%v, want 2 and false", got, p.buffering())
 	}
+	p.playing = true
 	p.ended()
 	load(2)
 	p.Jump(0)
@@ -149,6 +153,122 @@ func testPlayQueueBuffers(t *testing.T, fixture, quality string, info qqmusic.St
 	}
 	if p.Playing() || p.Loading() || p.out.Playing() {
 		t.Fatal("buffering started playback after a pause")
+	}
+}
+
+// Switching tracks cancels the old audio request even before it creates a decoder.
+func TestSwitchTrackCancelsOldAudio(t *testing.T) {
+	data, err := os.ReadFile("testdata/seek.mp3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, phase := range []string{"looking up the URL", "waiting for first bytes", "already playing"} {
+		t.Run(phase, func(t *testing.T) {
+			started, canceled, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+				if r.URL.Path == "/next" {
+					w.Write(data)
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+				if phase == "already playing" {
+					w.Write(data[:len(data)/2])
+				}
+				w.(http.Flusher).Flush()
+				close(started)
+				select {
+				case <-r.Context().Done():
+					close(canceled)
+				case <-release:
+				}
+			}))
+			defer server.Close()
+			defer close(release)
+
+			resolve := songURL
+			t.Cleanup(func() { songURL = resolve })
+			songURL = func(ctx context.Context, id int64, level, _ string) (*qqmusic.Stream, error) {
+				path := "/next"
+				if id == 1 {
+					if phase == "looking up the URL" {
+						close(started)
+						select {
+						case <-ctx.Done():
+							close(canceled)
+							return nil, ctx.Err()
+						case <-release:
+							return nil, errors.New("test ended before cancellation")
+						}
+					}
+					path = "/old"
+				}
+				return &qqmusic.Stream{URL: server.URL + path, Size: int64(len(data)), Type: "mp3", Level: level}, nil
+			}
+			cache := NewCache(t.TempDir(), 4096)
+			for _, id := range []int64{1, 2} {
+				if !cache.KeepLyrics(id, "[00:00.00]lyrics", "", "") {
+					t.Fatal("could not cache test lyrics")
+				}
+			}
+			posts := make(chan func(), 16)
+			p := New(func(fn func()) { posts <- fn })
+			p.Cache = cache
+			defer p.stop()
+			tracks := []qqmusic.Track{{ID: 1, Duration: 100000}, {ID: 2, Duration: 100000}}
+			p.PlayQueue(tracks, 0)
+			select {
+			case <-started:
+			case <-time.After(2 * time.Second):
+				t.Fatal("old request did not start")
+			}
+			if phase == "already playing" {
+				for p.Loading() {
+					next(t, posts)
+				}
+				if !p.Ready() || !p.Playing() {
+					t.Fatalf("old track did not start playback: %q", p.Err())
+				}
+			}
+
+			p.Next()
+			select {
+			case <-canceled:
+			case <-time.After(2 * time.Second):
+				t.Fatal("switching tracks did not cancel the old request")
+			}
+			for p.Loading() {
+				next(t, posts)
+			}
+			if p.Current().ID != 2 || !p.Ready() || !p.Playing() || p.Err() != "" {
+				t.Fatalf("next track did not start cleanly: track=%v, playing=%v, err=%q", p.Current(), p.Playing(), p.Err())
+			}
+		})
+	}
+}
+
+// Pausing during seekGap with fades disabled must not resume playback, and ending while paused must not advance.
+func TestPauseDuringSeekGapAndEndedWhilePaused(t *testing.T) {
+	posts := make(chan func(), 16)
+	p := New(func(fn func()) { posts <- fn })
+	p.PlaybackFade = func() bool { return false }
+	p.Cue([]qqmusic.Track{{ID: 1, Duration: 60000}, {ID: 2, Duration: 60000}})
+	out := audio.NewPlayer(&silence{})
+	defer out.Close()
+	p.Attach(out)
+	out.Play()
+	p.playing = true
+
+	p.Seek(10 * time.Second)
+	p.TogglePlay()
+	next(t, posts)
+	if p.Playing() || out.Playing() {
+		t.Fatalf("paused seek resumed playback with fade disabled: playing=%v out=%v", p.Playing(), out.Playing())
+	}
+
+	p.ended()
+	if p.Current().ID != 1 || p.Playing() {
+		t.Fatalf("ending while paused advanced track: cur=%d playing=%v", p.Current().ID, p.Playing())
 	}
 }
 
@@ -357,6 +477,7 @@ func TestSkippedTracksPlayOnlyWhenSelected(t *testing.T) {
 			}
 		}
 	}
+	p.playing = true // Cue leaves the track paused; model it playing before it ends.
 	p.ended()
 	started(3)
 	p.Prev()
@@ -1052,8 +1173,9 @@ func TestPlayNextAfterSongEnds(t *testing.T) {
 	for _, repeat := range []RepeatMode{RepeatOff, RepeatAll} {
 		for _, at := range []int{0, 1} {
 			p := New(func(func()) {})
+			defer p.stop()
 			p.Cue([]qqmusic.Track{{ID: 1}, {ID: 2}})
-			p.at, p.track, p.repeat = at, &p.queue[at], repeat
+			p.at, p.track, p.repeat, p.playing = at, &p.queue[at], repeat, true
 			p.PlayNext(qqmusic.Track{ID: 3})
 			p.ended()
 			if p.Current() == nil || p.Current().ID != 3 || !p.Playing() {

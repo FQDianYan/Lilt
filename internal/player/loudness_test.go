@@ -1,7 +1,6 @@
 package player
 
 import (
-	"context"
 	"errors"
 	"math"
 	"os"
@@ -42,7 +41,7 @@ func TestCachedPlaybackDoesNotWaitForSlowLoudness(t *testing.T) {
 			return qqmusic.Loudness{Gain: -6, Peak: 1}, nil
 		}
 		start := time.Now()
-		info, s, late, err := openTrack(context.Background(), c, qqmusic.Track{ID: 1, Duration: 5000}, "exhigh", true, songURL)
+		info, s, late, err := openTrack(t.Context(), c, qqmusic.Track{ID: 1, Duration: 5000}, "exhigh", true, songURL)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -167,7 +166,7 @@ func TestCachedSongLoudness(t *testing.T) {
 				}
 				return tc.v, tc.err
 			}
-			info, s, late, err := openTrack(context.Background(), c, qqmusic.Track{ID: 1, MID: "test-mid", Duration: 5000}, "exhigh", tc.normalize, songURL)
+			info, s, late, err := openTrack(t.Context(), c, qqmusic.Track{ID: 1, MID: "test-mid", Duration: 5000}, "exhigh", tc.normalize, songURL)
 			if err != nil {
 				t.Fatal(err)
 			}

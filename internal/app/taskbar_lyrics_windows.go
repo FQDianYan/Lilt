@@ -1,6 +1,7 @@
 package app
 
 import (
+	"errors"
 	"fmt"
 	"github.com/egoist/mygo"
 	"math"
@@ -316,11 +317,27 @@ func detachTaskbarLyricsWindow(w *mygo.Window) {
 type taskbarCOMObject struct{ vtable *[64]uintptr }
 type taskbarCOMReferences []*taskbarCOMObject
 
-func taskbarCOMCall(object *taskbarCOMObject, slot int, args ...uintptr) (uintptr, uintptr, syscall.Errno) {
-	return syscall.SyscallN(object.vtable[slot], append([]uintptr{uintptr(unsafe.Pointer(object))}, args...)...)
+const taskbarErrElementGone uint32 = 0x80040201 // UIA_E_ELEMENTNOTAVAILABLE
+
+type taskbarCOMError struct {
+	op string
+	hr uint32
 }
+
+func (e *taskbarCOMError) Error() string {
+	return fmt.Sprintf("%s: 0x%X", e.op, e.hr)
+}
+
+func isTaskbarElementGone(err error) bool {
+	var comErr *taskbarCOMError
+	return errors.As(err, &comErr) && comErr.hr == taskbarErrElementGone
+}
+
 func (refs *taskbarCOMReferences) own(object *taskbarCOMObject, hr uintptr) (*taskbarCOMObject, error) {
-	if int32(hr) < 0 || object == nil {
+	if int32(hr) < 0 {
+		return nil, &taskbarCOMError{op: "taskbar UI Automation HRESULT", hr: uint32(hr)}
+	}
+	if object == nil {
 		return nil, fmt.Errorf("taskbar UI Automation HRESULT 0x%X", uint32(hr))
 	}
 	*refs = append(*refs, object)
@@ -328,7 +345,8 @@ func (refs *taskbarCOMReferences) own(object *taskbarCOMObject, hr uintptr) (*ta
 }
 func (refs *taskbarCOMReferences) release() {
 	for i := len(*refs) - 1; i >= 0; i-- {
-		taskbarCOMCall((*refs)[i], 2)
+		object := (*refs)[i]
+		syscall.SyscallN(object.vtable[2], uintptr(unsafe.Pointer(object)))
 	}
 }
 
@@ -341,9 +359,9 @@ type taskbarVariant struct {
 
 func taskbarProperty(object *taskbarCOMObject, id int) (taskbarVariant, error) {
 	var value taskbarVariant
-	hr, _, _ := taskbarCOMCall(object, 10, uintptr(id), uintptr(unsafe.Pointer(&value)))
+	hr, _, _ := syscall.SyscallN(object.vtable[10], uintptr(unsafe.Pointer(object)), uintptr(id), uintptr(unsafe.Pointer(&value)))
 	if int32(hr) < 0 {
-		return value, fmt.Errorf("read taskbar automation property %d: 0x%X", id, uint32(hr))
+		return value, &taskbarCOMError{op: fmt.Sprintf("read taskbar automation property %d", id), hr: uint32(hr)}
 	}
 	return value, nil
 }
@@ -353,30 +371,33 @@ func taskbarClearVariant(v *taskbarVariant) {
 func taskbarCondition(refs *taskbarCOMReferences, automation *taskbarCOMObject, id int, kind uint16, value uint64) (*taskbarCOMObject, error) {
 	v := taskbarVariant{kind: kind, value: [2]uint64{value}}
 	var result *taskbarCOMObject
-	hr, _, _ := taskbarCOMCall(automation, 23, uintptr(id), uintptr(unsafe.Pointer(&v)), uintptr(unsafe.Pointer(&result)))
+	hr, _, _ := syscall.SyscallN(automation.vtable[23], uintptr(unsafe.Pointer(automation)), uintptr(id), uintptr(unsafe.Pointer(&v)), uintptr(unsafe.Pointer(&result)))
 	return refs.own(result, hr)
 }
 func taskbarJoinCondition(refs *taskbarCOMReferences, automation *taskbarCOMObject, slot int, a, b *taskbarCOMObject) (*taskbarCOMObject, error) {
 	var result *taskbarCOMObject
-	hr, _, _ := taskbarCOMCall(automation, slot, uintptr(unsafe.Pointer(a)), uintptr(unsafe.Pointer(b)), uintptr(unsafe.Pointer(&result)))
+	hr, _, _ := syscall.SyscallN(automation.vtable[slot], uintptr(unsafe.Pointer(automation)), uintptr(unsafe.Pointer(a)), uintptr(unsafe.Pointer(b)), uintptr(unsafe.Pointer(&result)))
 	return refs.own(result, hr)
 }
 func taskbarFindAll(refs *taskbarCOMReferences, element *taskbarCOMObject, scope int, condition *taskbarCOMObject) ([]*taskbarCOMObject, error) {
 	var array *taskbarCOMObject
-	hr, _, _ := taskbarCOMCall(element, 6, uintptr(scope), uintptr(unsafe.Pointer(condition)), uintptr(unsafe.Pointer(&array)))
+	hr, _, _ := syscall.SyscallN(element.vtable[6], uintptr(unsafe.Pointer(element)), uintptr(scope), uintptr(unsafe.Pointer(condition)), uintptr(unsafe.Pointer(&array)))
 	if _, err := refs.own(array, hr); err != nil {
 		return nil, err
 	}
 	var length int32
-	hr, _, _ = taskbarCOMCall(array, 3, uintptr(unsafe.Pointer(&length)))
+	hr, _, _ = syscall.SyscallN(array.vtable[3], uintptr(unsafe.Pointer(array)), uintptr(unsafe.Pointer(&length)))
 	if int32(hr) < 0 || length < 0 {
 		return nil, fmt.Errorf("invalid taskbar automation array")
 	}
 	result := make([]*taskbarCOMObject, 0, int(length))
 	for i := int32(0); i < length; i++ {
 		var item *taskbarCOMObject
-		hr, _, _ = taskbarCOMCall(array, 4, uintptr(i), uintptr(unsafe.Pointer(&item)))
+		hr, _, _ = syscall.SyscallN(array.vtable[4], uintptr(unsafe.Pointer(array)), uintptr(i), uintptr(unsafe.Pointer(&item)))
 		if _, err := refs.own(item, hr); err != nil {
+			if isTaskbarElementGone(err) {
+				continue
+			}
 			return nil, err
 		}
 		result = append(result, item)
@@ -395,7 +416,7 @@ func taskbarOccupiedBounds(taskbar uintptr, bounds taskbarNativeRect) ([]taskbar
 		return nil, err
 	}
 	var root *taskbarCOMObject
-	hr, _, _ = taskbarCOMCall(automation, 6, taskbar, uintptr(unsafe.Pointer(&root)))
+	hr, _, _ = syscall.SyscallN(automation.vtable[6], uintptr(unsafe.Pointer(automation)), taskbar, uintptr(unsafe.Pointer(&root)))
 	if _, err := refs.own(root, hr); err != nil {
 		return nil, err
 	}
@@ -482,6 +503,9 @@ func taskbarOccupiedBounds(taskbar uintptr, bounds taskbarNativeRect) ([]taskbar
 	for _, host := range hosts {
 		kind, e := taskbarProperty(host, 30003)
 		if e != nil {
+			if isTaskbarElementGone(e) {
+				continue
+			}
 			return nil, e
 		}
 		controlType := uint32(kind.value[0]) // VT_I4 only defines the low 32 bits.
@@ -489,22 +513,28 @@ func taskbarOccupiedBounds(taskbar uintptr, bounds taskbarNativeRect) ([]taskbar
 		if controlType == 50000 || controlType == 50002 || controlType == 50013 || controlType == 50004 || controlType == 50007 {
 			offscreen, e := taskbarProperty(host, 30022)
 			if e != nil {
+				if isTaskbarElementGone(e) {
+					continue
+				}
 				return nil, e
 			}
 			isVisible := offscreen.kind == 11 && offscreen.value[0]&0xffff == 0
 			taskbarClearVariant(&offscreen)
 			if isVisible {
-				if e = add(host); e != nil {
+				if e = add(host); e != nil && !isTaskbarElementGone(e) {
 					return nil, e
 				}
 			}
 		}
 		children, e := taskbarFindAll(&refs, host, 4, controls)
 		if e != nil {
+			if isTaskbarElementGone(e) {
+				continue
+			}
 			return nil, e
 		}
 		for _, child := range children {
-			if e = add(child); e != nil {
+			if e = add(child); e != nil && !isTaskbarElementGone(e) {
 				return nil, e
 			}
 		}

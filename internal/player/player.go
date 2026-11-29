@@ -148,9 +148,17 @@ func (p *Player) announce(t *qqmusic.Track, artwork []byte) {
 }
 
 func (p *Player) ended() {
+	if !p.playing {
+		if p.out != nil {
+			p.out.Pause()
+		}
+		p.sync()
+		return
+	}
 	if p.repeat == RepeatOne && !p.skips(p.track) {
 		p.out.Seek(0)
 		p.out.Play()
+		p.sync()
 		return
 	}
 	at := p.automaticAt(p.at, 1, p.repeat == RepeatAll && p.feed == nil)
@@ -666,7 +674,7 @@ func (p *Player) Seek(t time.Duration) {
 			}
 			p.seeking = false
 			out.Seek(t)
-			if p.playing || !out.Buffering() && !p.fade.silent() {
+			if p.playing || !out.Buffering() && p.fade.fadingOut() {
 				out.Play()
 			}
 			p.sync()
@@ -785,9 +793,14 @@ func (p *Player) Levels() ([Bands]float32, bool) {
 
 func (p *Player) stop() {
 	if p.cancelLoad != nil {
-		// Also wakes a decoder still waiting for the first bytes of a download.
 		p.cancelLoad()
 		p.cancelLoad = nil
+	}
+	p.loading = false
+	if st := p.stream; st != nil {
+		if dl, _ := st.source(); dl != nil {
+			dl.abort()
+		}
 	}
 	if out := p.out; out != nil {
 		// Paused first, it fades out over a few milliseconds, rather than
@@ -885,9 +898,6 @@ func (p *Player) loadSkipping(at, skipped int, play bool, from time.Duration, se
 	resolve := songURL
 	go func() {
 		info, s, loudness, err := openTrack(ctx, cache, t, level, normalize, resolve)
-		if err != nil {
-			cancel()
-		}
 		var policy audio.StreamBuffer
 		var dl *download
 		if err == nil {
@@ -901,7 +911,7 @@ func (p *Player) loadSkipping(at, skipped int, play bool, from time.Duration, se
 			}
 		}
 		p.post(func() {
-			if gen != p.gen {
+			if ctx.Err() != nil {
 				if s != nil {
 					s.Close()
 				}
@@ -909,6 +919,8 @@ func (p *Player) loadSkipping(at, skipped int, play bool, from time.Duration, se
 			}
 			p.loading = false
 			if err != nil {
+				cancel()
+				p.cancelLoad = nil
 				p.err = err.Error()
 				unavailable := errors.Is(err, qqmusic.ErrUnavailable)
 				if unavailable {
@@ -964,7 +976,7 @@ func (p *Player) loadSkipping(at, skipped int, play bool, from time.Duration, se
 			}
 			out.OnEnd(func() {
 				p.post(func() {
-					if gen != p.gen || p.out != out {
+					if ctx.Err() != nil || gen != p.gen || p.out != out {
 						return
 					}
 					if dl != nil && out.StreamError() != nil {
@@ -991,7 +1003,11 @@ func (p *Player) loadSkipping(at, skipped int, play bool, from time.Duration, se
 			select {
 			case v := <-loudness:
 				if v != nil {
-					p.post(func() { p.applyLateLoudness(gen, *v) })
+					p.post(func() {
+						if ctx.Err() == nil {
+							p.applyLateLoudness(gen, *v)
+						}
+					})
 				}
 			case <-ctx.Done():
 			}
@@ -1109,6 +1125,9 @@ func openTrack(ctx context.Context, cache *Cache, t qqmusic.Track, level string,
 			}
 			loudness = nil
 		case <-timer.C:
+		case <-ctx.Done():
+			s.Close()
+			return nil, nil, nil, ctx.Err()
 		}
 	}
 	return info, s, loudness, nil
