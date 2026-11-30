@@ -7,12 +7,8 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-// Bottom heights reserved above Now Playing's full-width control bars so
-// toasts sit clear of both their progress scrubbers and transport buttons.
-const (
-	stageBarHeight = 96
-	wallBarHeight  = 92
-)
+// Reserve space above the wall's progress scrubber and transport buttons.
+const wallBarHeight = 92
 
 var toastFade = ui.Animation{Duration: 200 * time.Millisecond}
 
@@ -68,11 +64,11 @@ func (a *app) toastViewport(c *ui.Context, npOpen bool) {
 	t := c.Theme()
 	st := toastStyleFor(t, npOpen)
 	w, _ := c.Size()
-	left, bottom := a.toastInsets(npOpen, t.Space(6))
+	left, bottom, align := a.toastPlacement(npOpen, t.Space(6))
 	maxWidth := max(0, w-left-t.Space(12))
 
 	ui.ToastViewportBase(c, func(viewport ui.Element, toasts []ui.Toast) {
-		viewport.Left(left).Bottom(bottom).AlignItems(ui.Center).Gap(t.Space(2))
+		viewport.Left(left).Bottom(bottom).AlignItems(align).Gap(t.Space(2))
 		for _, ts := range toasts {
 			p := ui.ToastBase(c, ts)
 			radius, padY := float32(999), float32(9)
@@ -112,18 +108,21 @@ func (a *app) toastViewport(c *ui.Context, npOpen bool) {
 	})
 }
 
-// toastInsets returns the left and bottom safe-area insets for the toast stack
-// based on the explicit view state rather than build order.
-func (a *app) toastInsets(npOpen bool, defaultBottom float32) (left, bottom float32) {
+// toastPlacement positions the stack from the active view rather than
+// whichever player bar happens to be built during a transition.
+func (a *app) toastPlacement(npOpen bool, defaultBottom float32) (left, bottom float32, align ui.Align) {
 	if !npOpen {
-		return sidebarWidth, playerBarHeight + pageGap
+		return sidebarWidth, playerBarHeight + pageGap, ui.Center
 	}
 	switch a.npPane {
 	case paneStage:
-		return 0, stageBarHeight + pageGap
+		// Align with the song title. The visible 4-DIP track is
+		// centered inside the taller slider.
+		const trackInset = (stageScrubH - 4) / 2
+		return stageTitleX, stageBarHeight + pageGap - trackInset, ui.Start
 	case paneWall:
-		return 0, wallBarHeight + pageGap
+		return 0, wallBarHeight + pageGap, ui.Center
 	default:
-		return 0, defaultBottom
+		return 0, defaultBottom, ui.Center
 	}
 }

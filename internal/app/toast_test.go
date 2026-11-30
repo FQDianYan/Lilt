@@ -63,8 +63,8 @@ func TestToastAvoidsPlayerBarAndTransition(t *testing.T) {
 		if math.Abs(float64(b.X+b.W/2-center)) > 1.5 {
 			t.Errorf("toast %q bounds %v; want centered in main pane around x=%.1f", title, b, center)
 		}
-		if b.Y+b.H > height-playerBarHeight {
-			t.Errorf("toast %q bounds %v overlaps player bar top %.1f", title, b, float32(height-playerBarHeight))
+		if gap := height - playerBarHeight - (b.Y + b.H); math.Abs(float64(gap-12)) > 1.5 {
+			t.Errorf("toast %q bounds %v; want 12 DIPs above the player bar, got %.1f", title, b, gap)
 		}
 		return b
 	}
@@ -170,6 +170,15 @@ func TestToastAvoidsStageAndWallBars(t *testing.T) {
 				if got.Y+got.H > play.Y {
 					t.Errorf("toast %v overlaps play button %v", got, play)
 				}
+				if tc.pane == paneStage {
+					title, ok := tt.Find(tr.Name)
+					gap := bar.Y + (bar.H-4)/2 - (got.Y + got.H)
+					if !ok || math.Abs(float64(got.X-title.X)) > 1 || math.Abs(float64(gap-12)) > 1 {
+						t.Errorf("toast %v should align to title %v and sit 12 DIPs above progress track %v", got, title, bar)
+					}
+				} else if math.Abs(float64(got.X+got.W/2-bar.X-bar.W/2)) > 1.5 {
+					t.Errorf("wall toast %v should stay centered above the bar %v", got, bar)
+				}
 				return got
 			}
 
@@ -191,8 +200,8 @@ func TestToastAvoidsStageAndWallBars(t *testing.T) {
 			a.npPane = paneQueue
 			tt.Frame()
 			q := toastBounds(t, tt, message)
-			if q.Y+q.H <= after.Y+after.H && q.Y+q.H < 500 {
-				t.Errorf("queue pane did not return toast near window bottom: %v", q)
+			if math.Abs(float64(q.X+q.W/2-440)) > 1.5 || math.Abs(float64(q.Y+q.H-556)) > 1.5 {
+				t.Errorf("queue pane did not return toast to the window's bottom center: %v", q)
 			}
 		})
 	}

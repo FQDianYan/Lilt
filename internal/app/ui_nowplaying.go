@@ -460,18 +460,32 @@ func qualityBadge(c *ui.Context, st *qqmusic.Stream) {
 		Padding(1, 7).Radius(999).Background(white.Alpha(0.08))
 }
 
+const (
+	stageBarPadX   = 48
+	stageBarPadY   = 28
+	stageBarGap    = 10
+	stageScrubH    = 14
+	stageCoverSize = 44
+	stageInfoGap   = 12
+
+	stageTitleX    = stageBarPadX + stageCoverSize + stageInfoGap
+	stageBarHeight = stageBarPadY + stageCoverSize + stageBarGap + stageScrubH
+)
+
 // stageBar is the slim bar along the foot of the stage: what plays, where
 // it is, and the controls.
 func (a *app) stageBar(c *ui.Context, tr *qqmusic.Track, art *artwork, accent ui.Color) {
 	pl := a.pl
-	ui.Column(c).Padding(0, 48, 28, 48).Gap(10).Children(func() {
-		a.npRise(a.scrubber(c.Key("stage-scrub"), &a.npScrub, white.Alpha(0.18), white.Alpha(0.9), 14, accent.Mix(white, 0.35)), 2)
+	ui.Column(c).Padding(0, stageBarPadX, stageBarPadY, stageBarPadX).Gap(stageBarGap).Children(func() {
+		a.npRise(a.scrubber(c.Key("stage-scrub"), &a.npScrub, white.Alpha(0.18), white.Alpha(0.9), stageScrubH, accent.Mix(white, 0.35)), 2)
 		ui.Row(c).Gap(14).AlignItems(ui.Center).Children(func() {
-			ui.Row(c).Grow(1).Basis(0).MinWidth(0).Gap(12).AlignItems(ui.Center).Children(func() {
+			ui.Row(c).Grow(1).Basis(0).MinWidth(0).Gap(stageInfoGap).AlignItems(ui.Center).Children(func() {
+				// Keep the title and the toast lined up while the cover loads.
+				cov := ui.Box(c.Key(tr.ID)).Size(stageCoverSize, stageCoverSize).Shrink(0)
 				if bmp := bitmap(art); bmp != nil {
-					cov := a.npMorph(c, ui.Box(c.Key(tr.ID)).Size(44, 44))
+					a.npMorph(c, cov)
 					in := artIn(cov, bmp)
-					cov.Children(func() { artImage(c, bmp, a.npRadius(c, 8, 44), in) })
+					cov.Children(func() { artImage(c, bmp, a.npRadius(c, 8, stageCoverSize), in) })
 				}
 				a.npRise(ui.Row(c).Shrink(1).MinWidth(0).Gap(12).AlignItems(ui.Center), 3).Children(func() {
 					ui.Column(c).Shrink(1).MinWidth(0).Gap(2).Children(func() {
