@@ -61,10 +61,14 @@ func toastStyleFor(t *ui.Theme, npOpen bool) toastStyle {
 // ToastViewportBase so they stay clear of playback bars across pages without
 // patching the framework or jumping during Now Playing transitions.
 func (a *app) toastViewport(c *ui.Context, npOpen bool) {
+	left, bottom, align := a.toastPlacement(npOpen, c.Theme().Space(6))
+	placeToastViewport(c, npOpen, left, bottom, align)
+}
+
+func placeToastViewport(c *ui.Context, npOpen bool, left, bottom float32, align ui.Align) {
 	t := c.Theme()
 	st := toastStyleFor(t, npOpen)
 	w, _ := c.Size()
-	left, bottom, align := a.toastPlacement(npOpen, t.Space(6))
 	maxWidth := max(0, w-left-t.Space(12))
 
 	ui.ToastViewportBase(c, func(viewport ui.Element, toasts []ui.Toast) {
