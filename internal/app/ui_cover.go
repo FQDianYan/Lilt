@@ -262,14 +262,16 @@ func (a *app) npCover(tr *qqmusic.Track, size, enter float32) {
 			return scale
 		})
 		box.Children(func() {
-			ui.Box().Style(fullPlaybackLayer(), s.Radius(radius.Get), s.Overflow(s.Clip), s.Background(white.Alpha(0.08))).
+			ui.Box().Style(fullPlaybackLayer(), s.Radius(radius.Get), s.Background(white.Alpha(0.08))).
 				Children(func() {
-					ui.DynamicOn(func() *artwork {
+					ui.DynamicOn(func() *ui.Bitmap {
 						a.artRevision()
-						return a.art.get(qqmusic.Sized(tr.Album.PicURL, 600), artBackdrop)
-					}, func(art *artwork) {
-						bmp := bitmap(art)
-						artImage(bmp, 0, artIn(box, bmp))
+						if bmp := bitmap(a.art.get(qqmusic.Sized(tr.Album.PicURL, 600), artBackdrop)); bmp != nil {
+							return bmp
+						}
+						return a.art.cachedCover(tr.Album.PicURL)
+					}, func(bmp *ui.Bitmap) {
+						artImageDynamic(bmp, radius.Get, artIn(box, bmp))
 					})
 				})
 			light := ui.Box().Style(fullPlaybackLayer()).PassThrough(true)

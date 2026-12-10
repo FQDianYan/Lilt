@@ -89,6 +89,12 @@ func (a *app) locateTrackButton(state *listScrollState, index int, header ui.Rea
 			s.Hover(hover), s.FocusVisible(hover),
 			s.Pressed(s.Background(radixGreen(dark, 4).Alpha(0.94)), s.BorderColor(radixGreen(dark, 7).Alpha(0.85)), s.Scale(0.94)),
 			s.Enter(s.Pose(in)), s.Exit(s.Pose(in)),
+			ui.LiveOpacity(func() float32 {
+				if a.npCovered() {
+					return 0
+				}
+				return 1
+			}),
 			ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: 140 * time.Millisecond}, Colors: true, Pose: true})).
 			FocusRing(false).Label("定位当前歌曲").Tooltip(tip).Material(glass.Blur{Radius: 14})
 		button.Children(func() { ui.Icon(iconLocate).Style(s.Width(16), s.Height(16)) })

@@ -502,9 +502,15 @@ func (a *app) playerBar() {
 	})
 	// Over the foot of the page: while content is under it, its edge frosts
 	// it, with a hairline along the top.
+	shown := edgeShown(a.bottomEdge)
 	edge := ui.Box().Key("bottom-edge").Style(style.Position(style.Absolute), style.Left(0), style.Right(0), style.Bottom(0), style.Height(playerBarHeight)).
 		Material(glass.ScrollEdge{Hard: true, Bottom: true, Background: p.bg})
-	edge.Style(ui.LiveOpacity(edgeShown(a.bottomEdge)))
+	edge.Style(ui.LiveOpacity(func() float32 {
+		if a.npCovered() {
+			return 0
+		}
+		return shown.Get()
+	}))
 	// The controls keep the middle, between sides that share what is left:
 	// narrower, the middle gives up to 140 DIPs, and what plays keeps room
 	// for its cover, some of its title and its heart.
@@ -571,8 +577,7 @@ func (a *app) playerBar() {
 				})
 				info.OnClick(func() {
 					a.npFrom = cover.LayoutBounds()
-					a.nowPlaying = true
-					a.refreshView()
+					a.setNowPlaying(true)
 				})
 				a.likeButton(tr, 16, p.muted, playerSurface).Style(style.Margin(0, 0, 0, 4), style.NoShrink(true))
 			})

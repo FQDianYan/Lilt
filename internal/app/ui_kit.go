@@ -245,10 +245,20 @@ func artIn(_ ui.Element, bmp *ui.Bitmap) float32 {
 // artImage fills its parent with bmp, its corners rounded by radius, as
 // far faded in as in.
 func artImage(bmp *ui.Bitmap, radius, in float32) {
+	artImageRadius(bmp, style.Radius(radius), in)
+}
+
+// artImageDynamic fills its parent with bmp, rounding its corners with a
+// reactive radius in the image shader instead of clipping its parent box.
+func artImageDynamic(bmp *ui.Bitmap, radius func() float32, in float32) {
+	artImageRadius(bmp, style.Radius(radius), in)
+}
+
+func artImageRadius(bmp *ui.Bitmap, radius style.Attr, in float32) {
 	if bmp == nil || in <= 0 {
 		return
 	}
-	img := ui.Image(bmp).Fit(ui.Cover).Style(style.Position(style.Absolute), style.Top(0), style.Left(0), style.Right(0), style.Bottom(0), style.Radius(radius))
+	img := ui.Image(bmp).Fit(ui.Cover).Style(style.Position(style.Absolute), style.Top(0), style.Left(0), style.Right(0), style.Bottom(0), radius)
 	if in < 1 {
 		img.Style(ui.LiveOpacity(in))
 	}

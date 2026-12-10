@@ -16,7 +16,27 @@ func (a *app) npAtRest(open bool) bool {
 	return a.npT <= 0
 }
 
-const npFromRadius = 8
+const (
+	npFromRadius = 8
+	// npCardFullProgress is the Now Playing spring progress at which the card
+	// clip reaches the window edges, releasing rounded clipping and enabling
+	// occlusion culling over the covered page during the spring tail.
+	npCardFullProgress = 0.70
+)
+
+// npCardProgress maps Now Playing transition progress t in [0, 1] to the card
+// expansion progress, reaching 1 smoothly with zero velocity at npCardFullProgress
+// while staying >= t everywhere so the card never clips the flying cover.
+func npCardProgress(t float32) float32 {
+	if t >= npCardFullProgress {
+		return 1
+	}
+	if t <= 0 {
+		return 0
+	}
+	u := t / npCardFullProgress
+	return 1 - (1-u)*(1-u)
+}
 
 // npFromRect is where the bar last laid out its cover, or where it would
 // before the bar has been built, for a window opened on Now Playing.
@@ -68,15 +88,20 @@ func (a *app) npRadius(c *ui.Context, r, size float32) float32 {
 	return min(lerp(r, npFromRadius, k)/s, size/2)
 }
 
-// npRise brings controls in after the cover, in order.
-func (a *app) npRise(e ui.Element, n int) ui.Element {
+// npRiseProgress tracks the staggered entrance progress for controls in slot n.
+func (a *app) npRiseProgress(n int) *ui.Memo[float32] {
 	c := ui.Current()
 	from := 0.3 + 0.07*float32(n)
-	progress := ui.NewMemo(func() float32 {
+	return ui.NewMemo(func() float32 {
 		if c.Preferences().ReduceMotion {
 			return 1
 		}
 		return smoothstep(from, from+0.4, a.npProgress())
 	})
+}
+
+// npRise brings controls in after the cover, in order.
+func (a *app) npRise(e ui.Element, n int) ui.Element {
+	progress := a.npRiseProgress(n)
 	return e.Style(ui.LiveOpacity(progress.Get), style.Y(func() float32 { return 24 * (1 - progress.Get()) }))
 }

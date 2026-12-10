@@ -6,6 +6,7 @@ import (
 	"image/png"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -330,6 +331,355 @@ func TestNowPlayingTransitionFrameBudget(t *testing.T) {
 	tt.Key(0, ui.KeyEscape)
 	if n := framesAt(a, tt, 12*time.Second); n > 3 {
 		t.Errorf("the closed card at rest: %d frames a second", n)
+	}
+}
+
+// Expanding and collapsing Now Playing must not rebuild the underlying page, burst
+// per-line offscreen layers on lyrics, or reallocate the backdrop canvas during close.
+func TestNowPlayingExpandTransitionCost(t *testing.T) {
+	a := newTestApp()
+	a.settings = defaultSettings()
+	a.settings.setBackdropStyle(backdropFlow)
+	a.profile = &qqmusic.Profile{UserID: 1, Nickname: "听众"}
+	a.mine = []qqmusic.Playlist{{ID: 1001, Name: "我喜欢", TrackCount: 60}}
+	pic := "https://y.gtimg.cn/music/photo_new/T002R500x500M000expandperf.jpg"
+	art := &artwork{
+		bmp:      solidBitmap(style.RGB(24, 96, 168)),
+		backdrop: solidBitmap(style.RGB(24, 96, 168)),
+		tint:     style.RGB(24, 96, 168),
+		ready:    artBackdrop,
+	}
+	for _, sz := range []int{96, 120, 200, 240, 400, 600} {
+		a.art.add(qqmusic.Sized(pic, sz), art)
+	}
+	for i := range 8 {
+		a.daily = append(a.daily, qqmusic.Track{ID: int64(100 + i), Name: "推荐歌曲", Album: qqmusic.Album{PicURL: pic}, Duration: 200000})
+		a.featured = append(a.featured, qqmusic.Playlist{ID: int64(200 + i), Name: "精选歌单", CoverURL: pic})
+	}
+	tr := qqmusic.Track{ID: 7, Name: "クラッシュバック", Artists: []qqmusic.Artist{{Name: "Lavt"}}, Album: qqmusic.Album{PicURL: pic}, Duration: 200000}
+	a.pl.Cue([]qqmusic.Track{tr})
+	lines := make([]lyrics.Line, 60)
+	for i := range lines {
+		at := time.Duration(i*3) * time.Second
+		end := at + 2500*time.Millisecond
+		text := "記憶の付箋が剥がれ落ちないよ"
+		lines[i] = lyrics.Line{
+			At:          at,
+			End:         end,
+			Text:        text,
+			Translation: "记忆的便签也怎么都剥落不掉啊",
+			Timed:       true,
+			Words:       lyrics.SpreadWords(text, at, end),
+		}
+	}
+	a.pl.SetLyrics(lines)
+	a.pl.Hold(90 * time.Second)
+	a.comments = commentState{track: tr.ID, loaded: true}
+	a.npPane = paneLyrics
+
+	tt := ui.NewTester(a.view, 1200, 800)
+	tt.SetDark(true)
+	tt.Frame()
+	tt.Advance(time.Second)
+	tt.Frame()
+
+	viewRev := a.viewChanges.Peek()
+	beforeOpenLayers := tt.Stats().Layers
+	beforeOpenStatic := len(tt.StaticEffects())
+	if err := tt.Click("打开正在播放"); err != nil {
+		t.Fatal(err)
+	}
+	if got := a.viewChanges.Peek(); got != viewRev {
+		t.Fatalf("opening Now Playing bumped viewRevision from %d to %d", viewRev, got)
+	}
+	beforeExpandUntracked := len(tt.Untracked())
+	beforeExpandOwned := len(tt.OwnedWrites())
+	maxExpandLayers := tt.Stats().Layers - beforeOpenLayers
+	sawCoveredMidExpand := false
+	coveredArrangedMax := 0
+	for range 32 {
+		before := tt.Stats()
+		wasCovered := a.npCovered()
+		tt.Frame()
+		after := tt.Stats()
+		if d := after.Layers - before.Layers; d > maxExpandLayers {
+			maxExpandLayers = d
+		}
+		if a.npT >= npCardFullProgress && a.npT < 1 {
+			if !a.npCovered() {
+				t.Fatalf("expected npCovered() once npT=%v >= %v", a.npT, npCardFullProgress)
+			}
+			sawCoveredMidExpand = true
+			if wasCovered {
+				if arranged := after.Arranged - before.Arranged; arranged > coveredArrangedMax {
+					coveredArrangedMax = arranged
+				}
+			}
+		}
+	}
+	totalExpandLayers := tt.Stats().Layers - beforeOpenLayers
+	if !sawCoveredMidExpand {
+		t.Fatalf("expand transition never sampled covered tail [%v, 1): final t=%v", npCardFullProgress, a.npT)
+	}
+	if maxExpandLayers > 6 || totalExpandLayers > 18 {
+		t.Fatalf("expanding 60-line lyrics burst offscreen layers: max=%d total=%d (want max<=6, total<=18)", maxExpandLayers, totalExpandLayers)
+	}
+	if coveredArrangedMax > 0 {
+		t.Fatalf("covered expand tail rearranged %d nodes (want 0)", coveredArrangedMax)
+	}
+	if got := tt.Untracked()[beforeExpandUntracked:]; len(got) > 0 {
+		t.Fatalf("untracked reactive reads during expand animation: %v", got)
+	}
+	if got := tt.OwnedWrites()[beforeExpandOwned:]; len(got) > 0 {
+		t.Fatalf("owned writes during expand animation: %v", got)
+	}
+	tt.Advance(time.Second)
+	tt.Frame()
+	if a.npT < 1 {
+		t.Fatalf("Now Playing did not settle open: t=%v", a.npT)
+	}
+	canvas := a.backdropCache.canvas
+	if canvas == nil {
+		t.Fatal("backdrop canvas was not created while Now Playing was open")
+	}
+	if cw, ch := canvas.Size(); cw != 1200 || ch != 800 {
+		t.Fatalf("backdrop canvas size is %dx%d, want 1200x800", cw, ch)
+	}
+
+	beforeClose := tt.Stats()
+	tt.Key(0, ui.KeyEscape)
+	afterClose := tt.Stats()
+	if got := a.viewChanges.Peek(); got != viewRev {
+		t.Fatalf("closing Now Playing bumped viewRevision from %d to %d", viewRev, got)
+	}
+	if made := afterClose.Made - beforeClose.Made; made != 0 {
+		t.Fatalf("closing Now Playing rebuilt %d nodes on the underlying page, want 0", made)
+	}
+	beforeCloseUntracked := len(tt.Untracked())
+	beforeCloseOwned := len(tt.OwnedWrites())
+	for range 24 {
+		tt.Frame()
+		if a.npT > 0 && a.backdropCache.canvas != canvas {
+			t.Fatalf("backdrop canvas was reallocated mid-close at t=%v", a.npT)
+		}
+	}
+	if got := tt.Untracked()[beforeCloseUntracked:]; len(got) > 0 {
+		t.Fatalf("untracked reactive reads during close animation: %v", got)
+	}
+	if got := tt.OwnedWrites()[beforeCloseOwned:]; len(got) > 0 {
+		t.Fatalf("owned writes during close animation: %v", got)
+	}
+	tt.Advance(time.Second)
+	tt.Frame()
+	if a.npT > 0 {
+		t.Fatalf("Now Playing did not settle closed: t=%v", a.npT)
+	}
+	if a.backdropCache.canvas != canvas || !a.backdropCache.closed {
+		t.Fatalf("backdrop canvas was not retained cleanly on close: same=%v closed=%v", a.backdropCache.canvas == canvas, a.backdropCache.closed)
+	}
+
+	// Reopening the same song reuses the retained backdrop canvas without reallocation or trails.
+	if err := tt.Click("打开正在播放"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(time.Second)
+	tt.Frame()
+	if a.backdropCache.canvas != canvas {
+		t.Fatal("reopening the same song reallocated the backdrop canvas")
+	}
+	if len(a.backdropCache.trails) != 0 {
+		t.Fatalf("reopening the same song started %d fade trails", len(a.backdropCache.trails))
+	}
+
+	// Switching to a different track while closed reuses the canvas allocation in place without fading from the old closed song.
+	tt.Key(0, ui.KeyEscape)
+	tt.Advance(time.Second)
+	tt.Frame()
+	pic2 := "https://y.gtimg.cn/music/photo_new/T002R500x500M000expandperf2.jpg"
+	art2 := &artwork{
+		bmp:      solidBitmap(style.RGB(200, 48, 36)),
+		backdrop: solidBitmap(style.RGB(200, 48, 36)),
+		tint:     style.RGB(200, 48, 36),
+		ready:    artBackdrop,
+	}
+	for _, sz := range []int{120, 600} {
+		a.art.add(qqmusic.Sized(pic2, sz), art2)
+	}
+	a.pl.Cue([]qqmusic.Track{{ID: 8, Name: "新歌", Album: qqmusic.Album{PicURL: pic2}, Duration: 200000}})
+	a.comments = commentState{track: 8, loaded: true}
+	a.refreshView()
+	tt.Frame()
+	if err := tt.Click("打开正在播放"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(time.Second)
+	tt.Frame()
+	if a.backdropCache.canvas != canvas {
+		t.Fatal("reopening a new song reallocated the backdrop canvas instead of redrawing in place")
+	}
+	if len(a.backdropCache.trails) != 0 {
+		t.Fatalf("reopening a different song after close started %d stale fade trails", len(a.backdropCache.trails))
+	}
+	if a.backdropCache.art != art2 || a.backdropCache.tint != art2.tint {
+		t.Fatalf("reopened backdrop did not redraw for the new song: art=%v tint=%v", a.backdropCache.art == art2, a.backdropCache.tint)
+	}
+	if got := tt.StaticEffects()[beforeOpenStatic:]; len(got) > 0 {
+		t.Fatalf("static effects during expand/reopen: %v", got)
+	}
+}
+
+// Fading the 60-line lyrics pane via per-line text alpha and fade-strip opacity
+// must allocate zero offscreen compositing layers across the entire 0 -> 1 rise.
+func TestNowPlayingLyricsPaneRiseUsesZeroOffscreenLayers(t *testing.T) {
+	a := newTestApp()
+	a.settings = defaultSettings()
+	tr := qqmusic.Track{ID: 7, Name: "クラッシュバック", Duration: 200000}
+	a.pl.Cue([]qqmusic.Track{tr})
+	lines := make([]lyrics.Line, 60)
+	for i := range lines {
+		at := time.Duration(i*3) * time.Second
+		end := at + 2500*time.Millisecond
+		text := "記憶の付箋が剥がれ落ちないよ"
+		lines[i] = lyrics.Line{
+			At:          at,
+			End:         end,
+			Text:        text,
+			Translation: "记忆的便签也怎么都剥落不掉啊",
+			Timed:       true,
+			Words:       lyrics.SpreadWords(text, at, end),
+		}
+	}
+	a.pl.SetLyrics(lines)
+	a.pl.Hold(90 * time.Second)
+	a.comments = commentState{track: tr.ID, loaded: true}
+
+	rise := ui.NewSignal(float32(0))
+	tt := ui.NewTester(func() {
+		ui.Column().Style(style.Width(600), style.Height(700),
+			style.Y(func() float32 { return 24 * (1 - rise.Get()) }),
+			ui.LiveOpacity(func() float32 {
+				if rise.Get() <= 0 {
+					return 0
+				}
+				return 1
+			})).Children(func() {
+			a.lyricsPaneIn(&tr, 1200, 800, nil, nil, rise.Get)
+		})
+	}, 600, 700)
+	tt.Frame()
+	before := tt.Stats()
+	for step := 1; step <= 20; step++ {
+		rise.Set(float32(step) / 20)
+		tt.Frame()
+	}
+	after := tt.Stats()
+	if added := after.Layers - before.Layers; added != 0 {
+		t.Fatalf("60-line lyrics pane rise created %d offscreen layers across 20 steps (want 0)", added)
+	}
+	if arranged := after.Arranged - before.Arranged; arranged != 0 {
+		t.Fatalf("60-line lyrics pane rise rearranged %d nodes across 20 steps (want 0)", arranged)
+	}
+	if shaped := after.Shaped - before.Shaped; shaped != 0 {
+		t.Fatalf("60-line lyrics pane rise reshaped %d nodes across 20 steps (want 0)", shaped)
+	}
+}
+
+// Expanding Now Playing defers comment fetches until settled, delivers comment results
+// via commentsChanges without bumping viewRevision, and prevents mid-expand background
+// view refreshes from rebuilding the covered home page until settled.
+func TestNowPlayingExpandDefersCommentsAndBlocksHomeRebuild(t *testing.T) {
+	a := newTestApp()
+	a.settings = defaultSettings()
+	a.profile = &qqmusic.Profile{UserID: 1, Nickname: "听众"}
+	for i := range 8 {
+		a.featured = append(a.featured, qqmusic.Playlist{ID: int64(200 + i), Name: "初始歌单"})
+	}
+	tr := qqmusic.Track{ID: 77, Name: "宝船", Duration: 200000}
+	a.pl.Cue([]qqmusic.Track{tr})
+	a.pl.SetLyrics(lyrics.Build("[00:01.00]第一句\n[00:05.00]第二句", "", ""))
+	a.npPane = paneLyrics
+
+	var commentCalls atomic.Int32
+	posted := make(chan func(), 4)
+	a.postFn = func(fn func()) { posted <- fn }
+	old := threadComments
+	t.Cleanup(func() { threadComments = old })
+	threadComments = func(_ string, _, _ int) (*qqmusic.Comments, error) {
+		commentCalls.Add(1)
+		return &qqmusic.Comments{
+			Latest: []qqmusic.Comment{{ID: 1, Content: "好听"}},
+			Total:  15000,
+		}, nil
+	}
+
+	tt := ui.NewTester(a.view, 1200, 800)
+	tt.Frame()
+	tt.Advance(time.Second)
+	tt.Frame()
+
+	viewRev := a.viewChanges.Peek()
+	if err := tt.Click("打开正在播放"); err != nil {
+		t.Fatal(err)
+	}
+	// Step into the middle of expansion (0 < npT < 1).
+	for range 6 {
+		tt.Frame()
+	}
+	if a.npT <= 0 || a.npT >= 1 {
+		t.Fatalf("expected mid-expand progress in (0, 1), got %v", a.npT)
+	}
+	if got := commentCalls.Load(); got != 0 {
+		t.Fatalf("commentsFor triggered %d fetch(es) before expand settled (npT=%v)", got, a.npT)
+	}
+	if got := a.viewChanges.Peek(); got != viewRev {
+		t.Fatalf("opening bumped viewRevision from %d to %d", viewRev, got)
+	}
+
+	// Simulate an unrelated background refresh arriving mid-expand: the covered home page must not rebuild mid-transition.
+	a.featured[0].Name = "后台更新歌单"
+	beforeRefresh := tt.Stats()
+	a.refreshView()
+	tt.Frame()
+	afterRefresh := tt.Stats()
+	if shaped := afterRefresh.Shaped - beforeRefresh.Shaped; shaped > 10 {
+		t.Fatalf("mid-expand refreshView rebuilt the covered home page (%d shaped texts, want <= 10)", shaped)
+	}
+	if made := afterRefresh.Made - beforeRefresh.Made; made > 20 {
+		t.Fatalf("mid-expand refreshView recreated %d nodes on the covered page (want <= 20)", made)
+	}
+
+	// Once settled open, commentsFor fires and its completion updates the tab without bumping viewRevision.
+	tt.Advance(time.Second)
+	tt.Frame()
+	if a.npT < 1 {
+		t.Fatalf("Now Playing did not settle open: t=%v", a.npT)
+	}
+	select {
+	case done := <-posted:
+		viewRevBeforeComment := a.viewChanges.Peek()
+		done()
+		if got := a.viewChanges.Peek(); got != viewRevBeforeComment {
+			t.Fatalf("comment load completion bumped viewRevision from %d to %d", viewRevBeforeComment, got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("deferred commentsFor did not fire after Now Playing settled")
+	}
+	if got := commentCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 comment fetch after settle, got %d", got)
+	}
+	tt.MoveTo(ui.Point{X: 600, Y: 400})
+	tt.Advance(300 * time.Millisecond)
+	tt.Frame()
+	if !tt.HasText("评论 1.5万") {
+		t.Fatalf("comments tab did not update via commentsChanges: %v", tt.Texts())
+	}
+
+	// Closing Now Playing reveals the home page update that arrived mid-expand.
+	tt.Key(0, ui.KeyEscape)
+	tt.Advance(time.Second)
+	tt.Frame()
+	if !tt.HasText("后台更新歌单") {
+		t.Fatalf("deferred home page refresh did not catch up after closing Now Playing")
 	}
 }
 

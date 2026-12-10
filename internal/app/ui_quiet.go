@@ -120,7 +120,7 @@ func (a *app) quietPlayback(tr *qqmusic.Track, lines []lyrics.Line, loaded bool)
 			cancel = c.After(next+20*time.Millisecond, tick)
 		}
 	}
-	ui.Effect(func() { a.viewRevision(); tick() })
+	ui.Effect(func() { a.viewRevision(); a.commentsRevision(); tick() })
 	ui.OnCleanup(func() {
 		if cancel != nil {
 			cancel()
@@ -133,21 +133,34 @@ func (a *app) quietPlayback(tr *qqmusic.Track, lines []lyrics.Line, loaded bool)
 const quietFaded = 0.06
 
 func quietUnder(e ui.Element, dim *ui.Animated) ui.Element {
-	return e.Style(ui.LiveOpacity(func() float32 { return 1 - (1-quietFaded)*dim.Get() }),
-		s.Invisible(func() bool { return dim.Get() > 0.98 }))
+	return quietUnderIn(e, dim, nil)
+}
+
+func quietUnderIn(e ui.Element, dim *ui.Animated, rise func() float32) ui.Element {
+	return e.Style(ui.LiveOpacity(func() float32 {
+		alpha := 1 - (1-quietFaded)*dim.Get()
+		if rise != nil {
+			alpha *= rise()
+		}
+		return alpha
+	}), s.Invisible(func() bool { return dim.Get() > 0.98 }))
 }
 
 func (a *app) quietCard(dim *ui.Animated, comment *ui.Signal[*qqmusic.Comment], top float32) {
-	a.hotCard(dim, comment, 22, s.Of(s.Position(s.Absolute), s.Top(top), s.Left(0), s.Right(24)))
+	a.quietCardIn(dim, comment, top, nil)
+}
+
+func (a *app) quietCardIn(dim *ui.Animated, comment *ui.Signal[*qqmusic.Comment], top float32, rise func() float32) {
+	a.hotCardIn(dim, comment, 22, s.Of(s.Position(s.Absolute), s.Top(top), s.Left(0), s.Right(24)), rise)
 }
 
 func (a *app) stageQuiet(dim *ui.Animated, comment *ui.Signal[*qqmusic.Comment], f, w float32) {
 	ui.Column().Style(fullPlaybackLayer(), s.Align(s.Center), s.Justify(s.Center)).PassThrough(true).Children(func() {
-		a.hotCard(dim, comment, min(34, max(24, f*0.55)), s.Width(min(760, w*0.6)))
+		a.hotCardIn(dim, comment, min(34, max(24, f*0.55)), s.Width(min(760, w*0.6)), nil)
 	})
 }
 
-func (a *app) hotCard(dim *ui.Animated, comment *ui.Signal[*qqmusic.Comment], size float32, place s.Attr) {
+func (a *app) hotCardIn(dim *ui.Animated, comment *ui.Signal[*qqmusic.Comment], size float32, place s.Attr, rise func() float32) {
 	ui.Show(func() bool { return dim.Get() > 0.01 }, func() {
 		ui.DynamicOn(comment.Get, func(cm *qqmusic.Comment) {
 			if cm == nil {
@@ -159,7 +172,13 @@ func (a *app) hotCard(dim *ui.Animated, comment *ui.Signal[*qqmusic.Comment], si
 				return false
 			})
 			card := ui.ButtonBase().Key("quiet").Style(place, s.Direction(s.Vertical), s.Align(s.Start), s.Padding(16, 12), s.Gap(14), s.Radius(14),
-				ui.LiveOpacity(func() float32 { return min(dim.Get(), max(0, in.Get())) }), s.Y(func() float32 { return (1 - in.Get()) * 16 }),
+				ui.LiveOpacity(func() float32 {
+					alpha := min(dim.Get(), max(0, in.Get()))
+					if rise != nil {
+						alpha *= rise()
+					}
+					return alpha
+				}), s.Y(func() float32 { return (1 - in.Get()) * 16 }),
 				s.Hover(s.Background(white.Alpha(0.06)))).FocusRing(false).Label("查看评论")
 			card.OnClick(func() { a.choosePane(paneComments) })
 			card.Children(func() {

@@ -174,6 +174,39 @@ func (c *artCache) get(url string, need artNeeds) *artwork {
 	return nil
 }
 
+// peek returns a ready artwork already cached for url (including entries still
+// deriving backdrop resources or kept in gone) without starting a load.
+func (c *artCache) peek(url string) *artwork {
+	if url == "" {
+		return nil
+	}
+	a := c.art[url]
+	if a == nil {
+		a = c.gone[url].Value()
+	}
+	if a == nil || a.failed || a.bmp == nil {
+		return nil
+	}
+	return a
+}
+
+// cachedCover returns the highest-resolution already-cached cover bitmap for
+// picURL without triggering network or decode work.
+func (c *artCache) cachedCover(picURL string) *ui.Bitmap {
+	if picURL == "" {
+		return nil
+	}
+	for _, size := range []int{600, 400, 240, 200, 120, 96} {
+		if a := c.peek(qqmusic.Sized(picURL, size)); a != nil {
+			return a.bmp
+		}
+	}
+	if a := c.peek(picURL); a != nil {
+		return a.bmp
+	}
+	return nil
+}
+
 func (c *artCache) load(url string, a *artwork, need artNeeds) {
 	request := &artRequest{want: need}
 	c.busy[url] = request

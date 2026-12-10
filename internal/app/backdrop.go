@@ -282,6 +282,7 @@ type backdropCache struct {
 	level    barState
 	last     time.Time
 	uniforms map[string]any
+	closed   bool // Now Playing closed since the last paint; redraw without crossfading if the track changed
 }
 
 func (bd *backdropCache) clearFade() {
@@ -355,6 +356,17 @@ func paintBackdropLayers(p *ui.Painter, layers []backdropLayer, src, dst ui.Rect
 
 // backdrop paints the selected backdrop behind Now Playing.
 func (a *app) backdrop(art *artwork, tint mygostyle.Color) {
+	a.backdropIn(art, tint, false)
+}
+
+// npBackdrop paints the Now Playing backdrop directly with its bloom opacity
+// and scale so the container avoids group-opacity offscreen layers and scaled
+// shader redraws during the expand/collapse transition.
+func (a *app) npBackdrop(art *artwork, tint mygostyle.Color) {
+	a.backdropIn(art, tint, true)
+}
+
+func (a *app) backdropIn(art *artwork, tint mygostyle.Color, bloom bool) {
 	c := ui.Current()
 	pl := a.pl
 	el := ui.Box().Style(fullPlaybackLayer()).PassThrough(true)
@@ -369,9 +381,33 @@ func (a *app) backdrop(art *artwork, tint mygostyle.Color) {
 		}{a.settings.backdropStyle(), c.Preferences().ReduceMotion, pl.Playing()}
 	})
 	ui.Effect(func() { settings.Get(); el.Repaint() })
+	var np *nowPlayingState
+	if bloom {
+		np = a.npReadState()
+		ui.Effect(func() { np.progress.Get(); el.Repaint() })
+	}
 	el.Draw(func(p *ui.Painter, r ui.Rect) {
 		prefs := settings.Peek()
 		style, still := prefs.style, prefs.still
+		opacity := float32(1)
+		dst := r
+		if bloom && !still {
+			t := np.progress.Peek()
+			opacity = smoothstep(0.05, 0.55, t)
+			if opacity <= 0 {
+				return
+			}
+			if zoom := 1 + 0.3*(1-t); zoom > 1 {
+				from := a.npFromRect(r.W, r.H)
+				ox, oy := r.X+from.X+24, r.Y+from.Y+24
+				dst = ui.Rect{
+					X: ox + (r.X-ox)*zoom,
+					Y: oy + (r.Y-oy)*zoom,
+					W: r.W * zoom,
+					H: r.H * zoom,
+				}
+			}
+		}
 		gpu := p.Accelerated()
 		scale := p.Scale()
 		cw := max(1, int(math.Ceil(float64(r.W*scale))))
@@ -395,8 +431,14 @@ func (a *app) backdrop(art *artwork, tint mygostyle.Color) {
 		}
 		now := p.Now()
 		bd.pruneFade(now)
+		closed := bd.closed
+		bd.closed = false
+		redraw := bd.canvas == nil
 		if bd.canvas != nil && (bd.art != art || bd.tint != tint) {
-			bd.startFade(now)
+			if !closed {
+				bd.startFade(now)
+			}
+			redraw = true
 		}
 		moved := false
 		moving := gpu && !still
@@ -408,7 +450,7 @@ func (a *app) backdrop(art *artwork, tint mygostyle.Color) {
 			moved = bd.stepFlow(now, pl.Playing(), moving && art != nil && art.backdrop != nil)
 		}
 		due := now.Sub(bd.at) >= backdropFrame-2*time.Millisecond
-		if bd.canvas == nil || moved && due {
+		if redraw || moved && due {
 			if bd.canvas == nil {
 				bd.canvas = ui.NewCanvas(cw, ch)
 			}
@@ -429,7 +471,7 @@ func (a *app) backdrop(art *artwork, tint mygostyle.Color) {
 			})
 		}
 		layers := bd.layers(now)
-		paintBackdropLayers(p, layers[:len(bd.trails)+1], ui.Rect{}, r, 1)
+		paintBackdropLayers(p, layers[:len(bd.trails)+1], ui.Rect{}, dst, opacity)
 		if len(bd.trails) > 0 {
 			p.RepaintNext()
 		}

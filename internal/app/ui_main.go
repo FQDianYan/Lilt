@@ -148,9 +148,11 @@ func (a *app) shortcuts() {
 			a.pl.TogglePlay()
 		}
 	})
-	ui.Shortcut(0, ui.KeyEscape, guard(func() {
-		a.nowPlaying = false
-	}))
+	ui.Shortcut(0, ui.KeyEscape, func() {
+		if !a.cacheMoving {
+			a.setNowPlaying(false)
+		}
+	})
 	for i := range 9 {
 		ui.Shortcut(ui.Cmd, ui.Key1+ui.Key(i), guard(func() {
 			if a.nowPlaying && a.pl.Current() != nil {
@@ -277,9 +279,10 @@ func (a *app) sidebar() {
 
 		nav := ui.ScrollView().Key("nav").TrackScroll(a.navScroll).Style(s.Grow(1), s.Margin(0, -6), s.Padding(0, 6), s.Gap(4))
 		navGlide := glide.within(nav)
+		navRev := a.backgroundViewRevision()
 		nav.Children(func() {
 			ui.Dynamic(func() {
-				a.viewRevision()
+				navRev.Get()
 				allowHover := true
 				a.navItem(iconHome, "首页", route{page: pageHome}, allowHover, navGlide)
 				a.navItem(iconDaily, "每日推荐", route{page: pageDaily}, allowHover, navGlide)
@@ -297,7 +300,7 @@ func (a *app) sidebar() {
 		a.sidebarUpdateButton()
 		ui.DynamicOn(func() bool {
 			a.viewRevision()
-			return a.route.page == pageSettings && !a.nowPlaying
+			return a.route.page == pageSettings
 		}, func(_ bool) {
 			a.navItem(iconSettings, "设置", route{page: pageSettings}, true, glide)
 		})
@@ -317,14 +320,20 @@ func (a *app) sidebar() {
 
 func (a *app) navItem(icon *ui.SVG, label string, r route, allowHover bool, glide *hoverGlideTarget) {
 	p := a.pal
-	selected := a.route.page == r.page && !a.nowPlaying
+	routeSelected := a.route.page == r.page
+	selected := func() bool { return routeSelected && !a.npOpenFlag() }
 	b := ui.ButtonBase().Key(label).Style(s.Height(34), s.Padding(0, 9, 0, 9), s.Gap(10), s.Radius(8), s.Align(s.Center), s.Justify(s.Start)).FocusRing(false).Label(label)
-	glide.bind(b, func() bool { return selected }, func() bool { return allowHover })
+	glide.bind(b, selected, func() bool { return allowHover })
 	a.styleSidebarItem(b, selected, allowHover)
 	b.Children(func() {
 		glyph := ui.Icon(icon).Style(s.Width(17), s.Height(17))
-		if selected {
-			glyph.Style(s.TextColor(p.accent))
+		if routeSelected {
+			glyph.Style(s.TextColor(func() s.Color {
+				if selected() {
+					return p.accent
+				}
+				return s.Color{}
+			}))
 		}
 		ui.Text(label).Style(s.FontSize(13.5), s.FontWeight(500))
 	})
@@ -339,19 +348,31 @@ func (a *app) navItem(icon *ui.SVG, label string, r route, allowHover bool, glid
 
 // styleSidebarItem gives navigation and playlists the same selection cue,
 // distinct from hover across solid, Mica and Acrylic surfaces.
-func (a *app) styleSidebarItem(b ui.Element, selected, allowHover bool) {
+func (a *app) styleSidebarItem(b ui.Element, selected func() bool, allowHover bool) {
 	p := a.pal
-	bg := s.Transparent
-	if selected {
-		bg = a.sidebarColors(ui.Current()).selectedBg
-	}
+	selectedBg := a.sidebarColors(ui.Current()).selectedBg
+	resting := p.muted.Mix(p.text, 0.22)
 	// Keep the existing inset without drawing a frame around the selection.
-	b.Checked(selected).Style(s.BorderWidth(1), s.BorderColor(s.Transparent), s.Background(bg))
-	if selected {
-		b.Style(s.TextColor(p.text))
-		return
+	b.Checked(selected).Style(
+		s.BorderWidth(1), s.BorderColor(s.Transparent),
+		s.Background(func() s.Color {
+			if selected() {
+				return selectedBg
+			}
+			return s.Transparent
+		}),
+		s.TextColor(func() s.Color {
+			if selected() {
+				return p.text
+			}
+			return resting
+		}),
+		s.FocusVisible(s.TextColor(p.text)),
+		ui.Animate(&ui.Transition{Colors: true, Animation: ui.Animation{Duration: 120 * time.Millisecond}}),
+	)
+	if allowHover {
+		b.Style(s.Hover(s.TextColor(p.text)))
 	}
-	sidebarForeground(b, p, p.muted.Mix(p.text, 0.22), allowHover)
 }
 
 func sidebarForeground(b ui.Element, p palette, resting s.Color, allowHover bool) {
@@ -554,7 +575,12 @@ func (a *app) pageTop() {
 	ui.Box().Key("top-edge").Style(s.Position(s.Absolute), s.Top(0), s.Left(0), s.Right(0), s.Height(func() s.Length {
 		top, _ := pageInsets(c)
 		return s.Px(top)
-	}), ui.LiveOpacity(shown)).DragWindow().
+	}), ui.LiveOpacity(func() float32 {
+		if a.npCovered() {
+			return 0
+		}
+		return shown.Get()
+	})).DragWindow().
 		Material(glass.ScrollEdge{Hard: true, Background: a.pal.bg})
 	ui.DynamicOn(func() [2]bool {
 		a.viewRevision()
@@ -573,10 +599,35 @@ func (a *app) pageTop() {
 	})
 }
 
+// backgroundViewRevision tracks viewRevision except while Now Playing is open,
+// preventing background refreshes from rebuilding the covered or hidden page
+// and sidebar while Now Playing is over them.
+func (a *app) backgroundViewRevision() *ui.Signal[uint64] {
+	if a.viewChanges == nil {
+		a.viewChanges = ui.NewSignal(uint64(0))
+	}
+	rev := ui.NewSignal(a.viewChanges.Peek())
+	type state struct {
+		rev   uint64
+		pause bool
+	}
+	ui.Watch(func() state {
+		r := a.viewRevision()
+		pause := a.npOpenFlag() && a.pl.Current() != nil
+		return state{r, pause}
+	}, func(next, _ state) {
+		if !next.pause {
+			rev.Set(next.rev)
+		}
+	})
+	return rev
+}
+
 func (a *app) content() {
 	c := ui.Current()
+	rev := a.backgroundViewRevision()
 	ui.Dynamic(func() {
-		a.viewRevision()
+		rev.Get()
 		c.Size().Get()
 		a.renderContent()
 	})

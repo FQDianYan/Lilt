@@ -137,10 +137,15 @@ func (a *app) wallSong(tr *qqmusic.Track, art *artwork, top, h float32) {
 		size := h - 48
 		fly := ui.Box().Key("wall-cover-morph").Style(s.Width(size), s.Height(size))
 		a.npMorph(fly).Children(func() {
-			cov := ui.Box().Key(coverKey{tr.ID, 0}).Style(s.Width(s.Fill), s.Height(s.Fill), s.Radius(func() float32 { return a.npRadius(c, 16, size) }),
-				s.Overflow(s.Clip), s.Background(white.Alpha(0.08)), s.Shadow(s.BoxShadow{Y: 24, Blur: 50, Spread: -12, Color: radixInk.Alpha(0.55)}))
+			radius := ui.NewMemo(func() float32 { return a.npRadius(c, 16, size) })
+			cov := ui.Box().Key(coverKey{tr.ID, 0}).Style(s.Width(s.Fill), s.Height(s.Fill), s.Radius(radius.Get),
+				s.Background(white.Alpha(0.08)), s.Shadow(s.BoxShadow{Y: 24, Blur: 50, Spread: -12, Color: radixInk.Alpha(0.55)}))
 			a.npBreathe(cov, func() float32 { a.viewRevision(); return lerp(0.92, 1, b2f(pl.Playing())) })
-			cov.Children(func() { artImage(bitmap(art), 0, artIn(cov, bitmap(art))) })
+			bmp := bitmap(art)
+			if bmp == nil {
+				bmp = a.art.cachedCover(tr.Album.PicURL)
+			}
+			cov.Children(func() { artImageDynamic(bmp, radius.Get, artIn(cov, bmp)) })
 		})
 		a.npRise(ui.Column().Style(s.Width(440), s.Shrink(1), s.MinWidth(0), s.Gap(4)), 1).Children(func() {
 			ui.DynamicOn(func() string { a.viewRevision(); return pl.Radio() }, func(radio string) {
