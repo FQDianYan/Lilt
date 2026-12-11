@@ -158,55 +158,54 @@ func TestVolumeBalanceMigration(t *testing.T) {
 	}
 }
 
-// With NM_FRAMES set, saves settings and startup migration progress in both themes.
+// With NM_FRAMES set, saves migration overlays in both hosts and themes.
 func TestSettingsFrames(t *testing.T) {
 	dir := os.Getenv("NM_FRAMES")
 	if dir == "" {
 		t.Skip()
 	}
 	for _, dark := range []bool{false, true} {
-		for _, width := range []int{480, 560, 880} {
+		theme := "light"
+		if dark {
+			theme = "dark"
+		}
+		for _, phase := range []cacheMovePhase{cacheMoveCopying, cacheMoveDone} {
 			a := newTestApp()
-			a.tray = &mygo.Tray{}
 			a.settings = defaultSettings()
-			a.settings.QuitOnClose = dark
-			a.settings.CacheDir = filepath.Join(t.TempDir(), "音乐缓存")
-			a.settings.CacheMB = 5120
 			a.pl.Cache = newSongCache(a.settings)
-			a.cacheUsed = 5 << 30
-			if dark {
-				pending := filepath.Join(t.TempDir(), "另一个磁盘")
-				a.settings.PendingCacheDir = &pending
+			a.route = route{page: pageSettings}
+			a.cacheMovePhase, a.cacheMoving = phase, phase == cacheMoveCopying
+			a.cacheMoveTarget = filepath.Join(t.TempDir(), "音乐缓存", "Lilt", "songs")
+			a.cacheMoveDone, a.cacheMoveTotal = 42<<20, 100<<20
+			state := "copying"
+			if phase == cacheMoveDone {
+				state = "done"
 			}
-			view, height := a.settingsView, 1400
-			if width == 880 {
-				a.cacheMoving = true
-				a.cacheMoveDone, a.cacheMoveTotal = 2<<30, 5<<30
-				view, height = a.view, 580
-			}
-			tt := ui.NewTester(view, width, height)
-			tt.SetScale(2)
-			tt.SetDark(dark)
-			tt.Frame()
-			appearance := "light"
-			if dark {
-				appearance = "dark"
-			}
-			name := fmt.Sprintf("settings-%d-%s.png", width, appearance)
-			if a.cacheMoving {
-				name = "cache-migration-" + appearance + ".png"
-			}
-			f, err := os.Create(filepath.Join(dir, name))
-			if err != nil {
-				t.Fatal(err)
-			}
-			err = png.Encode(f, tt.Image())
-			closeErr := f.Close()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if closeErr != nil {
-				t.Fatal(closeErr)
+			hosts := []struct {
+				name          string
+				view          func()
+				width, height float32
+			}{{"cache-float-" + state + "-" + theme + ".png", a.view, 960, 680}}
+			hosts = append(hosts, struct {
+				name          string
+				view          func()
+				width, height float32
+			}{"settings-float-" + state + "-" + theme + ".png", a.settingsView, 560, 720})
+			for _, host := range hosts {
+				tt := ui.NewTester(host.view, host.width, host.height)
+				tt.SetScale(2)
+				tt.SetDark(dark)
+				tt.Frame()
+				tt.Advance(time.Second)
+				f, err := os.Create(filepath.Join(dir, host.name))
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = png.Encode(f, tt.Image())
+				closeErr := f.Close()
+				if err != nil || closeErr != nil {
+					t.Fatalf("write frame: %v, %v", err, closeErr)
+				}
 			}
 		}
 	}
@@ -398,11 +397,12 @@ func TestHiResSettingsPersist(t *testing.T) {
 	}
 }
 
+// The badge follows the format of the playing stream.
 func TestQualityBadgeUsesActualStreamLevel(t *testing.T) {
-	st := &qqmusic.Stream{}
-	tt := ui.NewTester(func(c *ui.Context) { qualityBadge(c, st) }, 200, 80)
+	stream := ui.NewSignal[*qqmusic.Stream](nil)
+	tt := ui.NewTester(func() { ui.DynamicOn(stream.Get, qualityBadge) }, 200, 80)
 	for _, level := range []string{"hires", "lossless", "standard"} {
-		st.Level = level
+		stream.Set(&qqmusic.Stream{Level: level})
 		tt.Frame()
 		_, hiRes := tt.Find("Hi-Res")
 		_, lossless := tt.Find("无损")
@@ -410,6 +410,73 @@ func TestQualityBadgeUsesActualStreamLevel(t *testing.T) {
 			t.Fatalf("incorrect badge for %s", level)
 		}
 	}
+}
+
+// The separate Settings window follows appearance changes while it is open.
+func TestSettingsWindowFollowsAppearance(t *testing.T) {
+	a := newTestApp()
+	var theme *ui.Memo[bool]
+	tt := ui.NewTester(func() {
+		c := ui.Current()
+		a.settingsView()
+		theme = ui.NewMemo(func() bool { return c.Theme().Dark })
+	}, 560, 720)
+	for _, wantDark := range []bool{true, false} {
+		tt.SetDark(wantDark)
+		if theme.Get() != wantDark {
+			t.Fatalf("settings window dark appearance = %t, want %t", theme.Get(), wantDark)
+		}
+	}
+}
+
+func TestSystemAppearanceAppliesAndRefreshes(t *testing.T) {
+	originalSetSource := setThemeSource
+	t.Cleanup(func() { setThemeSource = originalSetSource })
+
+	var applied, refreshed mygo.ThemeSource
+	var refreshes int
+	setThemeSource = func(source mygo.ThemeSource) { applied = source }
+	a := &app{
+		settings:         defaultSettings(),
+		systemAppearance: mygo.ThemeLight,
+		refreshWindowChrome: func() {
+			refreshed = applied
+			refreshes++
+		},
+	}
+	check := func(want mygo.ThemeSource, wantRefreshes int) {
+		t.Helper()
+		if applied != want || refreshed != want || refreshes != wantRefreshes {
+			t.Fatalf("applied %q, styled %q after %d refreshes; want %q after %d refreshes",
+				applied, refreshed, refreshes, want, wantRefreshes)
+		}
+	}
+
+	a.applyAppearance()
+	check(mygo.ThemeLight, 1)
+	a.systemAppearanceChanged(mygo.ThemeDark)
+	check(mygo.ThemeDark, 2)
+	a.systemAppearanceChanged(mygo.ThemeDark)
+	check(mygo.ThemeDark, 2)
+
+	a.settings.Appearance = "light"
+	a.changed()
+	check(mygo.ThemeLight, 3)
+	a.systemAppearanceChanged(mygo.ThemeLight)
+	check(mygo.ThemeLight, 3)
+
+	a.settings.Appearance = "dark"
+	a.changed()
+	check(mygo.ThemeDark, 4)
+	a.systemAppearanceChanged(mygo.ThemeDark)
+	a.systemAppearanceChanged(mygo.ThemeLight)
+	check(mygo.ThemeDark, 4)
+
+	a.settings.Appearance = "system"
+	a.changed()
+	check(mygo.ThemeLight, 5)
+	a.systemAppearanceChanged(mygo.ThemeSystem)
+	check(mygo.ThemeSystem, 6)
 }
 
 // Turning off automatic checks saves the listener's choice for the next launch.
@@ -427,7 +494,7 @@ func TestSettingsDisableAutomaticUpdateChecks(t *testing.T) {
 		if !ok {
 			t.Fatalf("no row %s", title)
 		}
-		tt.ClickAt(560-28-16-12, bounds.Y+bounds.H/2)
+		tt.ClickAt(ui.Point{X: 560 - 28 - 16 - 12, Y: bounds.Y + bounds.H/2})
 		tt.Frame()
 	}
 	toggle("自动检查更新")

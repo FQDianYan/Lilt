@@ -15,24 +15,29 @@ import (
 	"lilt/internal/qqmusic"
 )
 
-// Clicking the account row drops its menu, which takes the focus so the
-// arrows walk its items, and Escape or a second click puts it away.
+// The account menu opens and closes with mouse and keyboard without rebuilding the page underneath it.
 func TestAccountMenu(t *testing.T) {
 	a := newTestApp()
 	a.settings = defaultSettings()
 	a.profile = &qqmusic.Profile{UserID: 1, Nickname: "小明"}
 	tt := ui.NewTester(a.view, 1000, 700)
 	tt.Frame()
+	revision := a.viewChanges.Peek()
 
 	if err := tt.Click("小明"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Frame()
-	if !a.accountOpen || !tt.HasText("退出登录") {
-		t.Fatalf("menu not open: %v", a.accountOpen)
+	if !a.accountMenuOpen().Peek() || !tt.HasText("退出登录") {
+		t.Fatalf("menu not open: %v", a.accountMenuOpen().Peek())
 	}
+	if tt.Focused("我的主页") {
+		t.Fatal("opening with the mouse focused the first item")
+	}
+	tt.Key(0, ui.KeyDown)
+	tt.Frame()
 	if !tt.Focused("我的主页") {
-		t.Fatal("the first item has no focus")
+		t.Fatal("Down did not move from the menu to the first item")
 	}
 	tt.Key(0, ui.KeyDown)
 	tt.Frame()
@@ -41,16 +46,26 @@ func TestAccountMenu(t *testing.T) {
 	}
 	tt.Key(0, ui.KeyEscape)
 	tt.Frame()
-	if a.accountOpen {
+	if a.accountMenuOpen().Peek() {
 		t.Fatal("Escape left the menu open")
 	}
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	if !a.accountMenuOpen().Peek() || !tt.Focused("我的主页") {
+		t.Fatal("opening from the keyboard did not focus the first item")
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
 
 	tt.Click("小明")
 	tt.Frame()
 	tt.Click("小明")
 	tt.Frame()
-	if a.accountOpen {
+	if a.accountMenuOpen().Peek() {
 		t.Fatal("a second click left the menu open")
+	}
+	if a.viewChanges.Peek() != revision {
+		t.Fatal("opening and closing the account menu refreshed the page underneath")
 	}
 }
 
@@ -76,24 +91,22 @@ func TestAccountMenuOpensOwnPage(t *testing.T) {
 	if a.route.page != pageUser || a.route.id != 42 {
 		t.Fatalf("route = %+v, want the page of user 42", a.route)
 	}
-	if a.accountOpen {
+	if a.accountMenuOpen().Peek() {
 		t.Fatal("the menu stayed open")
 	}
 }
 
-// fakeSubscriptions answers for the artists and podcasts the listener
-// follows, and tells on each time they are asked for.
+// fakeSubscriptions stubs followed artists and membership requests.
 func fakeSubscriptions(t *testing.T) chan struct{} {
 	asked := make(chan struct{}, 8)
-	ars, pods := followedArtists, subscribedPodcasts
+	ars := followedArtists
 	membership := userMembership
 	expiry := userMembershipExpiry
 	dates := userMembershipDates
 	t.Cleanup(func() {
-		followedArtists, subscribedPodcasts, userMembership, userMembershipExpiry, userMembershipDates = ars, pods, membership, expiry, dates
+		followedArtists, userMembership, userMembershipExpiry, userMembershipDates = ars, membership, expiry, dates
 	})
 	followedArtists = func() ([]qqmusic.ArtistProfile, error) { asked <- struct{}{}; return nil, nil }
-	subscribedPodcasts = func() ([]qqmusic.Podcast, error) { return nil, nil }
 	userMembership = func() (qqmusic.Membership, error) { return qqmusic.MembershipGreen, nil }
 	userMembershipExpiry = func(qqmusic.Membership) (string, error) { return "2027-06-30", nil }
 	userMembershipDates = func() (string, string, error) { return "2027-06-30", "", nil }
@@ -107,14 +120,10 @@ func ownPageApp() *app {
 	a.profile = &qqmusic.Profile{UserID: 9, Nickname: "听歌的人"}
 	user := qqmusic.User{UserID: 9, Nickname: "听歌的人", Signature: "在音乐里，寻找同路的人。", Follows: 12, Followeds: 24}
 	a.users[9] = &userData{
-		user:      &user,
-		playlists: []qqmusic.Playlist{{ID: 30, Name: "通勤路上", TrackCount: 40}},
-		artists:   []qqmusic.ArtistProfile{{Artist: qqmusic.Artist{ID: 7, Name: "MyGO!!!!!"}}, {Artist: qqmusic.Artist{ID: 10, Name: "Ave Mujica"}}},
-		podcasts: []qqmusic.Podcast{
-			{ID: 5, Name: "夜航电台", DJ: qqmusic.User{Nickname: "主播"}, ProgramCount: 120, Description: "每晚陪你说说话。"},
-			{ID: 6, Name: "通勤十分钟", ProgramCount: 48},
-		},
-		artistsShown: true, podcastsShown: true,
+		user:         &user,
+		playlists:    []qqmusic.Playlist{{ID: 30, Name: "通勤路上", TrackCount: 40}},
+		artists:      []qqmusic.ArtistProfile{{Artist: qqmusic.Artist{ID: 7, Name: "MyGO!!!!!"}}, {Artist: qqmusic.Artist{ID: 10, Name: "Ave Mujica"}}},
+		artistsShown: true,
 		membership:   qqmusic.MembershipGreen,
 		memberExpiry: "2027-06-30",
 	}
@@ -137,7 +146,7 @@ func TestOwnPageFollows(t *testing.T) {
 	if a.route.page != pageArtist || a.route.id != 10 {
 		t.Fatalf("route = %+v, want the page of artist 10", a.route)
 	}
-	a.users[9].subsLoading = 0 // what was asked for has landed
+	a.users[9].artistsLoading = false // what was asked for has landed
 	a.back()
 	wait(t, asked, "the artists followed, again")
 }
@@ -168,7 +177,7 @@ func TestOwnPageFrameBudget(t *testing.T) {
 	tt.Advance(time.Second)
 	tt.Frame()
 	tt.Advance(time.Second)
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Error("the page asks for frames while idle")
 	}
 }
@@ -220,7 +229,7 @@ func TestOwnPageHeaderFrames(t *testing.T) {
 			d := a.users[9]
 			d.user.Nickname, d.user.Signature, d.membership = tc.nickname, "", tc.level
 			a.route = route{page: pageUser, id: 9}
-			tt := ui.NewTester(a.view, tc.width, 700)
+			tt := ui.NewTester(a.view, float32(tc.width), 700)
 			tt.SetDark(dark)
 			tt.Advance(time.Second)
 			tt.Frame()
@@ -241,8 +250,7 @@ func TestOwnPageHeaderFrames(t *testing.T) {
 	}
 }
 
-// With NM_FRAMES set, saves the foot of the sidebar with the account menu
-// open, light and dark.
+// With NM_FRAMES set, saves the account menu entering, settled, and leaving in both appearances.
 func TestAccountMenuFrames(t *testing.T) {
 	dir := os.Getenv("NM_FRAMES")
 	if dir == "" {
@@ -255,21 +263,38 @@ func TestAccountMenuFrames(t *testing.T) {
 		tt := ui.NewTester(a.view, 1000, 600)
 		tt.SetDark(dark)
 		tt.Frame()
-		tt.Click("小明")
-		tt.Advance(time.Second)
-		tt.Frame()
-		img := tt.Image()
-		s := float32(img.Bounds().Dx()) / 1000
-		crop := image.Rect(0, int(400*s), int((sidebarWidth+20)*s), img.Bounds().Dy())
-		out := image.NewRGBA(image.Rect(0, 0, crop.Dx(), crop.Dy()))
-		draw.Draw(out, out.Bounds(), img, crop.Min, draw.Src)
-		name := "account-light.png"
+		appearance := "light"
 		if dark {
-			name = "account-dark.png"
+			appearance = "dark"
 		}
-		f, _ := os.Create(filepath.Join(dir, name))
-		png.Encode(f, out)
-		f.Close()
+		save := func(state string) {
+			img := tt.Image()
+			s := float32(img.Bounds().Dx()) / 1000
+			crop := image.Rect(0, int(400*s), int((sidebarWidth+20)*s), img.Bounds().Dy())
+			out := image.NewRGBA(image.Rect(0, 0, crop.Dx(), crop.Dy()))
+			draw.Draw(out, out.Bounds(), img, crop.Min, draw.Src)
+			f, err := os.Create(filepath.Join(dir, "account-"+appearance+"-"+state+".png"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = png.Encode(f, out)
+			closeErr := f.Close()
+			if err != nil || closeErr != nil {
+				t.Fatalf("save frame: %v, %v", err, closeErr)
+			}
+		}
+		if err := tt.Click("小明"); err != nil {
+			t.Fatal(err)
+		}
+		tt.Advance(32 * time.Millisecond)
+		save("entering")
+		tt.Advance(time.Second)
+		save("open")
+		if err := tt.Click("小明"); err != nil {
+			t.Fatal(err)
+		}
+		tt.Advance(32 * time.Millisecond)
+		save("leaving")
 	}
 }
 

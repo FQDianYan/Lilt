@@ -3,6 +3,7 @@ package app
 import (
 	"errors"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"lilt/internal/qqmusic"
@@ -74,12 +75,12 @@ func (d *dailyDislikes) record(id int64) {
 }
 
 func (a *app) canDislike(tr *qqmusic.Track) bool {
-	return a.profile != nil && tr != nil && tr.ID > 0 && tr.ProgramID == 0 &&
+	return a.profile != nil && tr != nil && tr.ID > 0 &&
 		tr.RecommendationAccount > 0 && tr.RecommendationAccount == a.profile.UserID
 }
 
 func (a *app) dislikeState(tr *qqmusic.Track) dislikeStatus {
-	if tr == nil || tr.ProgramID != 0 {
+	if tr == nil {
 		return 0
 	}
 	var local dislikeStatus
@@ -103,6 +104,17 @@ func (a *app) skipRecommendation(tr *qqmusic.Track) bool {
 	return a.canDislike(tr) && a.dislikeState(tr) == dislikeConfirmed
 }
 
+// recommendationSkipped keeps mounted rows current as the blacklist loads or changes.
+func (a *app) recommendationSkipped(tr *qqmusic.Track) func() bool {
+	if tr.RecommendationAccount == 0 {
+		return func() bool { return false }
+	}
+	return ui.NewMemo(func() bool {
+		a.viewRevision()
+		return a.skipRecommendation(tr)
+	}).Get
+}
+
 const dislikedLabel = "已不喜欢"
 
 func recommendationRowLabel(name string, skipped bool) string {
@@ -112,28 +124,31 @@ func recommendationRowLabel(name string, skipped bool) string {
 	return name
 }
 
-func dislikedBadge(c *ui.Context, color ui.Color) {
-	ui.Text(c, dislikedLabel).FontSize(10.5).TextColor(color).SingleLine().Shrink(0)
+func dislikedBadge(color s.Color) {
+	ui.Text(dislikedLabel).Style(s.FontSize(10.5), s.TextColor(color), s.SingleLine(true), s.NoShrink(true))
 }
 
-func (a *app) dislikeButton(c *ui.Context, tr *qqmusic.Track, size float32, color ui.Color) {
-	if !a.canDislike(tr) {
-		return
-	}
-	status := a.dislikeState(tr)
-	if status == dislikeConfirmed {
-		// Show the outcome in the same slot, without the hover and press effects of an action.
-		roundButtonBase(c, size, color, dislikedLabel).Shrink(0).Disabled(true).DimDisabled(false).
-			Children(func() { ui.Icon(c, iconHeartOffFill).Size(size, size) })
-		return
-	}
-	label := "不喜欢这首歌"
-	if status == dislikePending {
-		label = "正在提交不喜欢"
-	}
-	iconButton(c, iconHeartOff, size, color, label, mediaSurface).Shrink(0).
-		Disabled(status != 0 || !a.nowPlaying).
-		OnClick(func() { a.dislikeCurrent(tr) })
+func (a *app) dislikeButton(tr *qqmusic.Track, size float32, color s.Color) {
+	ui.Show(func() bool { a.viewRevision(); return a.canDislike(tr) }, func() {
+		ui.DynamicOn(func() dislikeStatus {
+			a.viewRevision()
+			return a.dislikeState(tr)
+		}, func(status dislikeStatus) {
+			if status == dislikeConfirmed {
+				// Show the outcome in the same slot, without hover or press feedback.
+				roundButtonBase(size, color, dislikedLabel).Style(s.NoShrink(true)).Disabled(true).DimDisabled(false).
+					Children(func() { ui.Icon(iconHeartOffFill).Style(s.Width(size), s.Height(size)) })
+				return
+			}
+			label := "不喜欢这首歌"
+			if status == dislikePending {
+				label = "正在提交不喜欢"
+			}
+			iconButton(iconHeartOff, size, color, label, mediaSurface).Style(s.NoShrink(true)).
+				Disabled(func() bool { a.viewRevision(); return status != 0 || !a.nowPlaying }).
+				OnClick(a.action(func() { a.dislikeCurrent(tr) }))
+		})
+	})
 }
 
 func (a *app) dislikeCurrent(tr *qqmusic.Track) {

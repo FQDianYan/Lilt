@@ -1,47 +1,42 @@
 package app
 
 import (
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"lilt/internal/qqmusic"
 )
 
-// userDetail and userPlaylists load a user and their playlists from
-// NetEase, and followedArtists and subscribedPodcasts what the listener
-// follows; tests replace them.
+// Tests replace the user, playlist, artist, and membership requests.
 var (
 	userDetail           = qqmusic.UserDetail
 	userPlaylists        = qqmusic.UserPlaylists
 	followedArtists      = qqmusic.FollowedArtists
-	subscribedPodcasts   = qqmusic.SubscribedPodcasts
 	userMembership       = qqmusic.UserMembership
 	userMembershipExpiry = qqmusic.UserMembershipExpiry
 	userMembershipDates  = qqmusic.UserMembershipDates
 )
 
 // userData is what the app has of a user: who they are, and the playlists
-// they made that anyone may see. Of the listener's own page, it has the
-// artists they follow and the podcasts they subscribe to too, which
-// NetEase shows no one else.
+// they made that anyone may see. The listener's own page also shows the
+// artists they follow and their membership.
 type userData struct {
 	user      *qqmusic.User
 	playlists []qqmusic.Playlist
 	loading   int // how many of the two are on their way
 	err       string
 
-	artists       []qqmusic.ArtistProfile
-	podcasts      []qqmusic.Podcast
-	artistsShown  bool // whether artists has loaded once
-	podcastsShown bool
-	subsLoading   int
-	membership    qqmusic.Membership
-	memberLoading bool
-	memberErr     bool
-	memberExpiry  string
-	expiryLoading bool
-	expiryErr     bool
-	greenExpiry   string
-	superExpiry   string
+	artists        []qqmusic.ArtistProfile
+	artistsShown   bool // whether artists has loaded once
+	artistsLoading bool
+	membership     qqmusic.Membership
+	memberLoading  bool
+	memberErr      bool
+	memberExpiry   string
+	expiryLoading  bool
+	expiryErr      bool
+	greenExpiry    string
+	superExpiry    string
 }
 
 func (a *app) loadUser(id int64) {
@@ -50,8 +45,9 @@ func (a *app) loadUser(id int64) {
 		d = &userData{}
 		a.users[id] = d
 	}
+	a.touchUserCache(id)
 	if a.profile != nil && a.profile.UserID == id {
-		a.loadSubscriptions(d)
+		a.loadFollowedArtists(d)
 		a.loadMembership(id, d)
 	}
 	if d.user != nil || d.loading > 0 {
@@ -169,7 +165,7 @@ func (a *app) acceptMembershipExpiry(id int64, d *userData, level qqmusic.Member
 	}
 }
 
-func (a *app) membershipBadge(c *ui.Context, id int64, d *userData) {
+func (a *app) membershipBadge(id int64, d *userData) {
 	p := a.pal
 	label, ink, background := "会员状态未知", p.muted, radixSage(p.dark, 3)
 	switch d.membership {
@@ -185,58 +181,50 @@ func (a *app) membershipBadge(c *ui.Context, id int64, d *userData) {
 	} else if d.memberLoading && d.membership == "" {
 		label = "正在查询会员状态"
 	}
-	ui.Row(c).Shrink(1).Wrap().AlignItems(ui.Center).Gap(8).Children(func() {
-		ui.Box(c).Padding(3, 8).Radius(4).Background(background).Children(func() {
-			ui.Text(c, label).FontSize(11).FontWeight(500).TextColor(ink).SingleLine()
+	ui.Row().Style(style.Shrink(1), style.Wrap(true), style.Align(style.Center), style.Gap(8)).Children(func() {
+		ui.Box().Style(style.Padding(3, 8), style.Radius(4), style.Background(background)).Children(func() {
+			ui.Text(label).Style(style.FontSize(11), style.FontWeight(500), style.TextColor(ink), style.SingleLine(true))
 		})
 		if !d.memberErr && !d.expiryErr && d.memberExpiry != "" {
-			ui.Text(c, d.memberExpiry+" 到期").FontSize(12).TextColor(p.muted).SingleLine()
+			ui.Text(d.memberExpiry+" 到期").Style(style.FontSize(12), style.TextColor(p.muted), style.SingleLine(true))
 		}
-		if d.memberErr && ui.ButtonBase(c).Label("重试会员状态").Padding(4, 6).Children(func() {
-			ui.Text(c, "重试").FontSize(12).TextColor(p.accent)
-		}).Clicked() {
-			a.loadMembership(id, d)
+		if d.memberErr {
+			ui.ButtonBase().Label("重试会员状态").Style(style.Padding(4, 6)).Children(func() {
+				ui.Text("重试").Style(style.FontSize(12), style.TextColor(p.accent))
+			}).OnClick(a.action(func() {
+				a.loadMembership(id, d)
+			}))
 		}
 		if d.memberErr && !d.expiryErr {
 			if d.greenExpiry != "" {
-				ui.Text(c, "绿钻有效期至 "+d.greenExpiry).FontSize(12).TextColor(p.muted).SingleLine()
+				ui.Text("绿钻有效期至 "+d.greenExpiry).Style(style.FontSize(12), style.TextColor(p.muted), style.SingleLine(true))
 			}
 			if d.superExpiry != "" {
-				ui.Text(c, "超级会员有效期至 "+d.superExpiry).FontSize(12).TextColor(p.muted).SingleLine()
+				ui.Text("超级会员有效期至 "+d.superExpiry).Style(style.FontSize(12), style.TextColor(p.muted), style.SingleLine(true))
 			}
 		}
-		if !d.memberErr && d.expiryErr && ui.ButtonBase(c).Label("重试到期时间").Padding(4, 6).Children(func() {
-			ui.Text(c, "到期时间获取失败，重试").FontSize(12).TextColor(p.accent)
-		}).Clicked() {
-			a.loadMembershipExpiry(id, d, d.membership)
+		if !d.memberErr && d.expiryErr {
+			ui.ButtonBase().Label("重试到期时间").Style(style.Padding(4, 6)).Children(func() {
+				ui.Text("到期时间获取失败，重试").Style(style.FontSize(12), style.TextColor(p.accent))
+			}).OnClick(a.action(func() {
+				a.loadMembershipExpiry(id, d, d.membership)
+			}))
 		}
 	})
 }
 
-// loadSubscriptions loads the artists the listener follows and the
-// podcasts they subscribe to, each time their page shows: they follow and
-// subscribe on other pages, and these keep up. What they had shows while
-// the lists are on their way.
-func (a *app) loadSubscriptions(d *userData) {
-	if d.subsLoading > 0 {
+// loadFollowedArtists refreshes the list each time the listener's page opens.
+func (a *app) loadFollowedArtists(d *userData) {
+	if d.artistsLoading {
 		return
 	}
-	d.subsLoading = 2
+	d.artistsLoading = true
 	go func() {
 		ars, err := followedArtists()
 		a.post(func() {
-			d.subsLoading--
+			d.artistsLoading = false
 			if err == nil {
 				d.artists, d.artistsShown = ars, true
-			}
-		})
-	}()
-	go func() {
-		pods, err := subscribedPodcasts()
-		a.post(func() {
-			d.subsLoading--
-			if err == nil {
-				d.podcasts, d.podcastsShown = pods, true
 			}
 		})
 	}()
@@ -255,76 +243,60 @@ func publicPlaylists(lists []qqmusic.Playlist, uid int64) []qqmusic.Playlist {
 	return out
 }
 
-func (a *app) userPage(c *ui.Context) {
+func (a *app) userPage() {
 	p := a.pal
 	id := a.route.id
 	d := a.users[id]
 	if d.user == nil {
 		if d.loading == 0 {
-			a.centered(c, d.err, func() { a.loadUser(id) })
+			a.centered(d.err, func() { a.loadUser(id) })
 			return
 		}
-		s := a.pageShimmer(c)
-		a.scrollPage(c, func() {
-			a.playlistHeaderSkeleton(c, s)
-			a.playlistCardsSkeleton(c, s, a.columns(c, 168), 168, false)
+		s := a.pageShimmer()
+		a.scrollPage(func() {
+			a.playlistHeaderSkeleton(s)
+			a.playlistCardsSkeleton(s, a.columns(168), 168, false)
 		})
 		return
 	}
 	u := d.user
 	own := a.profile != nil && a.profile.UserID == id
-	a.scrollPageRows(c, func(allowHover bool, glide *hoverGlideTarget) {
-		ui.Row(c).Gap(28).AlignItems(ui.Center).Children(func() {
-			ui.Box(c).Size(artistPhotoSize, artistPhotoSize).Radius(artistPhotoSize/2).Shadow(0, 18, 40, -10, p.cardShade).Children(func() {
-				a.coverFill(c, u.AvatarURL, 600, artistPhotoSize/2)
+	a.scrollPageRows(func(allowHover func() bool, _ *hoverGlideTarget) {
+		ui.Row().Style(style.Gap(28), style.Align(style.Center)).Children(func() {
+			ui.Box().Style(style.Width(artistPhotoSize), style.Height(artistPhotoSize)).Style(style.Radius(artistPhotoSize/2), style.Shadow(style.BoxShadow{X: 0, Y: 18, Blur: 40, Spread: -10, Color: p.cardShade})).Children(func() {
+				a.coverFill(u.AvatarURL, 600, artistPhotoSize/2)
 			})
-			ui.Column(c).Grow(1).Shrink(1).MinWidth(0).AlignItems(ui.Start).Gap(8).Children(func() {
-				ui.Text(c, u.Nickname).MinWidth(0).FontSize(30).FontWeight(700).LetterSpacing(-0.6).MaxLines(2).LineHeight(1.2)
+			ui.Column().Style(style.Grow(1), style.Shrink(1), style.MinWidth(0), style.Align(style.Start), style.Gap(8)).Children(func() {
+				ui.Text(u.Nickname).Style(style.MinWidth(0), style.FontSize(30), style.FontWeight(700), style.LetterSpacing(-0.6), style.MaxLines(2), style.LineHeight(1.2))
 				if own {
-					a.membershipBadge(c, id, d)
+					a.membershipBadge(id, d)
 				}
 				if u.Signature != "" {
-					ui.Text(c, u.Signature).FontSize(12.5).TextColor(p.muted).MaxLines(2).LineHeight(1.45)
+					ui.Text(u.Signature).Style(style.FontSize(12.5), style.TextColor(p.muted), style.MaxLines(2), style.LineHeight(1.45))
 				}
 			})
 		})
-		a.section(c, "创建的歌单")
+		a.section("创建的歌单")
 		switch {
 		case d.loading > 0:
-			a.playlistCardsSkeleton(c, a.pageShimmer(c), a.columns(c, 168), 168, false)
+			a.playlistCardsSkeleton(a.pageShimmer(), a.columns(168), 168, false)
 		case len(d.playlists) == 0:
-			a.empty(c, "暂无公开歌单")
+			a.empty("暂无公开歌单")
 		default:
-			ui.Grid(c).Columns(a.columns(c, 168)).GapX(20).GapY(28).Children(func() {
+			ui.Box().Style(style.Columns(style.Repeat(a.columns(168), style.Fr(1))), style.GapX(20), style.GapY(28)).Children(func() {
 				for i := range d.playlists {
-					a.playlistCard(c.Key(d.playlists[i].ID), &d.playlists[i])
-				}
-			})
-		}
-		if own && d.podcastsShown {
-			a.section(c, "订阅的播客")
-			if len(d.podcasts) == 0 {
-				a.empty(c, "还没有订阅播客")
-			}
-			columns := a.columns(c, 340)
-			var podcastGlide *hoverGlideTarget
-			if columns == 1 {
-				podcastGlide = glide
-			}
-			ui.Grid(c).Columns(columns).GapX(8).GapY(4).Margin(0, -12).Children(func() {
-				for i := range d.podcasts {
-					a.podcastRow(c.Key(d.podcasts[i].ID), &d.podcasts[i], allowHover, podcastGlide)
+					a.playlistCard(&d.playlists[i], allowHover)
 				}
 			})
 		}
 		if own && d.artistsShown {
-			a.section(c, "关注的歌手")
+			a.section("关注的歌手")
 			if len(d.artists) == 0 {
-				a.empty(c, "还没有关注歌手")
+				a.empty("还没有关注歌手")
 			}
-			ui.Grid(c).Columns(a.columns(c, 132)).GapX(20).GapY(28).Children(func() {
+			ui.Box().Style(style.Columns(style.Repeat(a.columns(132), style.Fr(1))), style.GapX(20), style.GapY(28)).Children(func() {
 				for i := range d.artists {
-					a.artistCard(c.Key(d.artists[i].ID), &d.artists[i])
+					a.artistCard(&d.artists[i])
 				}
 			})
 		}
@@ -332,25 +304,26 @@ func (a *app) userPage(c *ui.Context) {
 }
 
 // userRow is a user in a list, opening their page.
-func (a *app) userRow(c *ui.Context, u *qqmusic.User, allowHover bool, glide *hoverGlideTarget) {
+func (a *app) userRow(u *qqmusic.User, allowHover func() bool, glide *hoverGlideTarget) {
 	p := a.pal
-	row := ui.ButtonBase(c).Padding(10, 12).Gap(14).Radius(10).AlignItems(ui.Center).FocusRing(false).Label(u.Nickname)
-	hovered := allowHover && row.Hovered()
-	glide.background(row, p, false, hovered)
-	metaColor := p.muted
-	if hovered {
-		metaColor = p.muted.Mix(p.text, 0.22)
+	row := ui.ButtonBase().Style(style.Padding(10, 12), style.Gap(14), style.Radius(10), style.Align(style.Center)).FocusRing(false).Label(u.Nickname)
+	hovered := glide.background(row, p, func() bool { return false }, allowHover)
+	metaColor := func() style.Color {
+		if hovered() {
+			return p.muted.Mix(p.text, 0.22)
+		}
+		return p.muted
 	}
 	row.Children(func() {
-		a.cover(c, u.AvatarURL, 120, 48, 24)
-		ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(4).Children(func() {
-			ui.Text(c, u.Nickname).FontSize(14).FontWeight(600).SingleLine()
+		a.cover(u.AvatarURL, 120, 48, 24)
+		ui.Column().Style(style.Grow(1), style.Shrink(1), style.MinWidth(0), style.Gap(4)).Children(func() {
+			ui.Text(u.Nickname).Style(style.FontSize(14), style.FontWeight(600), style.SingleLine(true))
 			if u.Signature != "" {
-				ui.Text(c, u.Signature).FontSize(12.5).TextColor(metaColor).SingleLine()
+				ui.Text(u.Signature).Style(style.FontSize(12.5), style.TextColor(metaColor), style.SingleLine(true))
 			}
 		})
 	})
-	if row.Clicked() {
+	row.OnClick(func() {
 		a.open(route{page: pageUser, id: u.UserID})
-	}
+	})
 }

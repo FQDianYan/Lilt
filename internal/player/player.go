@@ -56,13 +56,19 @@ type Player struct {
 	repeat  RepeatMode
 	volume  float64
 
+	queueVersion     uint64
+	sessionSnapVer   uint64
+	sessionSnapQueue []qqmusic.Track
+	sessionSnapOrder []int
+
 	// A radio goes on with the tracks its feed gives, as the queue nears
 	// its end, for as long as nothing else is played.
 	radio    string
 	feed     func(got func([]qqmusic.Track))
-	radioGen int  // counts radios, to drop what an old one gives
-	feeding  bool // the feed is asked
-	awaiting bool // at the queue's end, for what the feed gives
+	radioGen int           // counts radios, to drop what an old one gives
+	feeding  bool          // the feed is asked
+	awaiting bool          // at the queue's end, for what the feed gives
+	radioIDs map[int64]int // queue membership, including manually queued duplicates
 
 	track           *qqmusic.Track
 	out             *audio.Player
@@ -74,7 +80,8 @@ type Player struct {
 	selectedSkipped bool // the listener explicitly selected a skipped track
 	err             string
 	gen             int // counts loads, to drop the results of stale ones
-	cancelLoad      context.CancelFunc
+	trackCtx        context.Context
+	cancelTrack     context.CancelFunc
 
 	lyrics       []lyrics.Line
 	lyricsLoaded bool
@@ -111,6 +118,79 @@ func New(post func(func())) *Player {
 		p.post(func() {})
 	})
 	return p
+}
+
+// ActiveCachePath returns the file currently used by the playback stream.
+func (p *Player) ActiveCachePath() string {
+	if p == nil || p.stream == nil {
+		return ""
+	}
+	d, _ := p.stream.source()
+	if d == nil {
+		return ""
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.file == nil {
+		return ""
+	}
+	return d.file.Name()
+}
+
+// SuspendForCacheMove detaches the active playback stream so open cache files
+// can be moved cleanly on Windows. wait closes the output and blocks until the
+// underlying file handle is released; resume reloads the suspended track from
+// the current cache at its previous position and play state.
+func (p *Player) SuspendForCacheMove() (wait func(context.Context), resume func()) {
+	noopWait := func(context.Context) {}
+	noopResume := func() {}
+	if p == nil {
+		return noopWait, noopResume
+	}
+	sess, hasSession := p.Session()
+	wasPlaying := p.playing
+	p.cancelTrackTasks()
+	p.loading = false
+	out, st := p.out, p.stream
+	var dl *download
+	if st != nil {
+		dl, _ = st.source()
+		if dl != nil {
+			dl.abort()
+		}
+	}
+	p.out, p.stream, p.info = nil, nil, nil
+	p.playing, p.seeking = false, false
+	p.fade.attach(nil, 1)
+	if out != nil || st != nil || wasPlaying {
+		p.gen++
+		p.sync()
+	}
+	wait = func(ctx context.Context) {
+		if out != nil {
+			out.Pause()
+			out.Close()
+		} else if st != nil {
+			st.Close()
+		}
+		if dl != nil {
+			dl.waitReleased(ctx)
+		}
+	}
+	if !hasSession {
+		return wait, noopResume
+	}
+	selectedSkipped := p.selectedSkipped
+	return wait, func() {
+		p.queue, p.order = slices.Clone(sess.Queue), slices.Clone(sess.Order)
+		p.markQueueChanged()
+		if p.radioIDs != nil {
+			p.indexRadioQueue()
+		}
+		p.shuffle, p.repeat = sess.Shuffle, sess.Repeat%3
+		p.radio = sess.Radio
+		p.loadSkipping(sess.At, 0, wasPlaying, time.Duration(sess.Position)*time.Millisecond, selectedSkipped)
+	}
 }
 
 // sync shows the system, and Changed, where playback is.
@@ -187,9 +267,9 @@ func (p *Player) PlayQueue(tracks []qqmusic.Track, start int) {
 	}
 	if p.shuffle {
 		p.shuffleOrder(start)
-		p.loadSelected(0)
-		return
+		start = 0
 	}
+	p.markQueueChanged()
 	p.loadSelected(start)
 }
 
@@ -198,9 +278,13 @@ func (p *Player) PlayQueue(tracks []qqmusic.Track, start int) {
 func (p *Player) PlayNext(t qqmusic.Track) {
 	i := len(p.queue)
 	p.queue = append(p.queue, t)
+	if p.radioIDs != nil {
+		p.radioIDs[t.ID]++
+	}
 	// A menu can insert while the queue view is being built. Keep its copy
 	// of the old order intact until the next build.
 	p.order = slices.Insert(slices.Clone(p.order), p.at+1, i)
+	p.markQueueChanged()
 	p.sync()
 }
 
@@ -220,6 +304,13 @@ func (p *Player) Remove(i int) {
 	if pos < 0 {
 		return
 	}
+	if p.radioIDs != nil {
+		id := p.queue[i].ID
+		p.radioIDs[id]--
+		if p.radioIDs[id] == 0 {
+			delete(p.radioIDs, id)
+		}
+	}
 	newQueue := slices.Delete(slices.Clone(p.queue), i, i+1)
 	newOrder := make([]int, 0, len(p.order)-1)
 	for k, v := range p.order {
@@ -232,6 +323,7 @@ func (p *Player) Remove(i int) {
 		newOrder = append(newOrder, v)
 	}
 	p.queue, p.order = newQueue, newOrder
+	p.markQueueChanged()
 	if len(p.queue) == 0 {
 		p.stop()
 		p.gen++
@@ -287,15 +379,20 @@ func (p *Player) RadioFrom(name string, tracks []qqmusic.Track, feed func(got fu
 	if p.track == nil {
 		return
 	}
+	p.endRadio()
 	p.queue, p.order, p.at = []qqmusic.Track{*p.track}, []int{0}, 0
+	p.markQueueChanged()
+	p.indexRadioQueue()
 	p.appendTracks(tracks)
-	p.AttachRadio(name, feed)
+	p.radio, p.feed = name, feed
+	p.refill()
 }
 
 // AttachRadio makes the queue the radio name's, which feed goes on with,
 // as after restoring a session that played it.
 func (p *Player) AttachRadio(name string, feed func(got func([]qqmusic.Track))) {
 	p.endRadio()
+	p.indexRadioQueue()
 	p.radio, p.feed = name, feed
 	p.refill()
 }
@@ -317,17 +414,19 @@ func (p *Player) EndRadio() {
 		for i := range p.order {
 			p.order[i] = i
 		}
+		p.markQueueChanged()
 	}
 	if awaiting {
 		// At its end, waiting for more: nothing plays on.
 		p.playing = false
-		p.sync()
 	}
+	p.sync()
 }
 
 func (p *Player) endRadio() {
 	p.radioGen++
 	p.radio, p.feed, p.feeding, p.awaiting = "", nil, false, false
+	p.radioIDs = nil
 }
 
 // Radio returns the name of the radio playing, or "".
@@ -371,30 +470,26 @@ func (p *Player) awaitFeed() {
 	p.refill()
 }
 
-// appendTracks adds tracks to the end of the queue, but those in it.
+func (p *Player) indexRadioQueue() {
+	p.radioIDs = make(map[int64]int, len(p.queue))
+	for _, t := range p.queue {
+		p.radioIDs[t.ID]++
+	}
+}
+
+// appendTracks adds new radio tracks in feed order.
 func (p *Player) appendTracks(tracks []qqmusic.Track) {
-	if len(tracks) == 0 {
-		return
-	}
-	pending := make(map[int64]bool, len(tracks))
+	added := false
 	for _, t := range tracks {
-		pending[t.ID] = true
-	}
-	for i := range p.queue {
-		id := p.queue[i].ID
-		if pending[id] {
-			delete(pending, id)
-			if len(pending) == 0 {
-				return
-			}
-		}
-	}
-	for _, t := range tracks {
-		if pending[t.ID] {
-			delete(pending, t.ID)
+		if p.radioIDs[t.ID] == 0 {
+			p.radioIDs[t.ID] = 1
 			p.order = append(p.order, len(p.queue))
 			p.queue = append(p.queue, t)
+			added = true
 		}
+	}
+	if added {
+		p.markQueueChanged()
 	}
 }
 
@@ -410,28 +505,45 @@ func (p *Player) shuffleOrder(first int) {
 
 func (p *Player) ToggleShuffle() {
 	p.shuffle = !p.shuffle
-	if len(p.order) == 0 {
-		return
-	}
-	cur := p.order[max(p.at, 0)]
-	if p.shuffle {
-		p.shuffleOrder(cur)
-		p.at = 0
-	} else {
-		for i := range p.order {
-			p.order[i] = i
+	if len(p.order) > 0 {
+		cur := p.order[max(p.at, 0)]
+		if p.shuffle {
+			p.shuffleOrder(cur)
+			p.at = 0
+		} else {
+			for i := range p.order {
+				p.order[i] = i
+			}
+			p.at = cur
 		}
-		p.at = cur
+		p.markQueueChanged()
+	}
+	if p.Changed != nil {
+		p.Changed()
 	}
 }
 
-func (p *Player) CycleRepeat() { p.repeat = (p.repeat + 1) % 3 }
+func (p *Player) CycleRepeat() {
+	p.repeat = (p.repeat + 1) % 3
+	if p.Changed != nil {
+		p.Changed()
+	}
+}
 
 // Current returns the track playing or loading, or nil.
 func (p *Player) Current() *qqmusic.Track { return p.track }
 
 // Queue returns the tracks queued, in the order they were given.
 func (p *Player) Queue() []qqmusic.Track { return p.queue }
+
+// QueueVersion increments whenever the queue contents or play order change.
+func (p *Player) QueueVersion() uint64 { return p.queueVersion }
+
+func (p *Player) markQueueChanged() {
+	p.queueVersion++
+	p.sessionSnapQueue = nil
+	p.sessionSnapOrder = nil
+}
 
 // Playing reports what the listener wants: false while paused.
 func (p *Player) Playing() bool { return p.playing }
@@ -477,30 +589,6 @@ func (p *Player) Downloaded() (float64, bool) {
 	}
 	dl, _ := p.stream.source()
 	return dl.Progress(), true
-}
-
-// Audio is the current track's sound decoded apart from what plays, as
-// OpenAudio opens it: interleaved stereo at its rate, read as it
-// downloads.
-type Audio interface {
-	SampleRate() int
-	Channels() int
-	Read(dst []float32) (int, error)
-	// SetPosition goes to a frame, of SampleRate a second.
-	SetPosition(frame int64) error
-	Close() error
-}
-
-// OpenAudio opens the current track's sound again, for decoding apart
-// from what plays, as for transcribing an episode. It reads the same
-// download, waiting for what has not come in, and fails once the track
-// changes. It works on any goroutine once opened; close it when done.
-func (p *Player) OpenAudio() (Audio, error) {
-	if p.stream == nil || p.track == nil {
-		return nil, errors.New("player: nothing loaded")
-	}
-	dl, _ := p.stream.source()
-	return openShared(dl, p.track.Duration)
 }
 
 // PlayOrder returns the queue's indices in play order, and where the
@@ -665,6 +753,7 @@ const seekGap = 30 * time.Millisecond
 func (p *Player) Seek(t time.Duration) {
 	if p.out == nil {
 		p.pending = t
+		p.sync()
 		return
 	}
 	out := p.out
@@ -708,14 +797,18 @@ func (p *Player) RefreshGain() {
 	}
 	// Enabling mid-song fetches measurements without restarting playback.
 	t, gen := *p.track, p.gen
+	ctx := p.trackCtx
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	fetch := songLoudness
 	go func() {
-		v, err := fetch(t)
+		v, err := fetch(ctx, t)
 		if err != nil {
 			return
 		}
 		p.post(func() {
-			if gen == p.gen && p.info != nil {
+			if ctx.Err() == nil && gen == p.gen && p.info != nil {
 				p.info = withLoudness(p.info, v)
 				p.applyGain()
 			}
@@ -804,10 +897,7 @@ func (p *Player) Levels() ([Bands]float32, bool) {
 }
 
 func (p *Player) stop() {
-	if p.cancelLoad != nil {
-		p.cancelLoad()
-		p.cancelLoad = nil
-	}
+	p.cancelTrackTasks()
 	p.loading = false
 	if st := p.stream; st != nil {
 		if dl, _ := st.source(); dl != nil {
@@ -825,6 +915,13 @@ func (p *Player) stop() {
 	p.fade.attach(nil, 1)
 }
 
+func (p *Player) cancelTrackTasks() {
+	if p.cancelTrack != nil {
+		p.cancelTrack()
+		p.cancelTrack, p.trackCtx = nil, nil
+	}
+}
+
 // load plays the track at order[at], skipping those that cannot play.
 func (p *Player) load(at int) {
 	p.loadSkipping(at, 0, true, 0, false)
@@ -838,6 +935,8 @@ func (p *Player) loadSelected(at int) {
 // skipping those that cannot play: skipped of them so far.
 func (p *Player) loadSkipping(at, skipped int, play bool, from time.Duration, selectedSkipped bool) {
 	p.stop()
+	trackCtx, cancelTrack := context.WithCancel(context.Background())
+	p.trackCtx, p.cancelTrack = trackCtx, cancelTrack
 	p.gen++
 	gen := p.gen
 	p.at = at
@@ -855,24 +954,28 @@ func (p *Player) loadSkipping(at, skipped int, play bool, from time.Duration, se
 		p.Changed()
 	}
 	p.refill()
+	if trackCtx.Err() != nil {
+		return
+	}
 
 	cache := p.Cache
 	coverURL := qqmusic.Sized(t.Album.PicURL, 600)
 	if coverURL != "" {
+		fetch := fetchCover
 		go func() {
 			var cover []byte
 			var err error
 			if cached, ok := cache.LookupCover(coverURL); ok {
 				cover = cached
 			} else {
-				cover, err = fetchCover(coverURL)
-				if err == nil {
+				cover, err = fetch(trackCtx, coverURL)
+				if err == nil && trackCtx.Err() == nil {
 					cache.KeepCover(coverURL, cover)
 				}
 			}
 			if err == nil && len(cover) > 0 {
 				p.post(func() {
-					if gen == p.gen {
+					if trackCtx.Err() == nil && gen == p.gen {
 						p.announce(&t, cover)
 					}
 				})
@@ -880,16 +983,20 @@ func (p *Player) loadSkipping(at, skipped int, play bool, from time.Duration, se
 		}()
 	}
 
+	lyricsForTrack := songLyrics
 	go func() {
 		var lrc, trans, timed string
 		var err error
 		if cached, ok := cache.LookupLyrics(t.ID); ok {
 			lrc, trans, timed = cached.LRC, cached.Translation, cached.Timed
 		} else {
-			lrc, trans, timed, err = songLyrics(t.ID)
-			if err == nil {
+			lrc, trans, timed, err = lyricsForTrack(trackCtx, t.ID)
+			if err == nil && trackCtx.Err() == nil {
 				cache.KeepLyrics(t.ID, lrc, trans, timed)
 			}
+		}
+		if trackCtx.Err() != nil {
+			return
 		}
 		var lines []lyrics.Line
 		if err == nil {
@@ -897,7 +1004,7 @@ func (p *Player) loadSkipping(at, skipped int, play bool, from time.Duration, se
 		}
 		instrumental := err == nil && len(lines) == 0 && lyrics.IsInstrumental(lrc)
 		p.post(func() {
-			if gen == p.gen {
+			if trackCtx.Err() == nil && gen == p.gen {
 				p.lyrics = lines
 				p.lyricsLoaded = true
 				p.instrumental = instrumental
@@ -909,8 +1016,7 @@ func (p *Player) loadSkipping(at, skipped int, play bool, from time.Duration, se
 		level = p.Quality()
 	}
 	normalize := p.Normalize != nil && p.Normalize() != NormalizeOff
-	ctx, cancel := context.WithCancel(context.Background())
-	p.cancelLoad = cancel
+	ctx, cancel := context.WithCancel(trackCtx)
 	resolve := songURL
 	go func() {
 		info, s, loudness, err := openTrack(ctx, cache, t, level, normalize, resolve)
@@ -936,15 +1042,10 @@ func (p *Player) loadSkipping(at, skipped int, play bool, from time.Duration, se
 			p.loading = false
 			if err != nil {
 				cancel()
-				p.cancelLoad = nil
 				p.err = err.Error()
 				unavailable := errors.Is(err, qqmusic.ErrUnavailable)
 				if unavailable {
-					if t.ProgramID != 0 {
-						p.err = "这期节目需要购买才能收听"
-					} else {
-						p.err = "这首歌需要 VIP 才能播放"
-					}
+					p.err = "这首歌需要 VIP 才能播放"
 				}
 				// Skip only per-track unplayable errors while actively trying to play.
 				if p.playing && unavailable {
@@ -1114,7 +1215,7 @@ func openTrack(ctx context.Context, cache *Cache, t qqmusic.Track, level string,
 		loudness = result
 		fetch := songLoudness
 		go func() {
-			v, err := fetch(t)
+			v, err := fetch(ctx, t)
 			if err != nil {
 				result <- nil
 				return
@@ -1150,9 +1251,9 @@ func openTrack(ctx context.Context, cache *Cache, t qqmusic.Track, level string,
 }
 
 var (
-	fetchCover   = qqmusic.Fetch
-	songLyrics   = qqmusic.Lyrics
-	songLoudness = qqmusic.SongLoudness
+	fetchCover   = qqmusic.FetchContext
+	songLyrics   = qqmusic.LyricsContext
+	songLoudness = qqmusic.SongLoudnessContext
 	songURL      = qqmusic.SongURLAbove
 )
 
@@ -1181,23 +1282,28 @@ func (p *Player) Session() (Session, bool) {
 	if p.track == nil || p.at < 0 {
 		return Session{}, false
 	}
-	queue := slices.Clone(p.queue)
-	for i := range queue {
-		t := &queue[i]
-		t.Artists = slices.Clone(t.Artists)
-		t.Alias = slices.Clone(t.Alias)
-		if t.Privilege != nil {
-			privilege := *t.Privilege
-			t.Privilege = &privilege
+	if p.sessionSnapQueue == nil || p.sessionSnapVer != p.queueVersion {
+		queue := slices.Clone(p.queue)
+		for i := range queue {
+			t := &queue[i]
+			t.Artists = slices.Clip(slices.Clone(t.Artists))
+			t.Alias = slices.Clip(slices.Clone(t.Alias))
+			if t.Privilege != nil {
+				privilege := *t.Privilege
+				t.Privilege = &privilege
+			}
+			if t.Volume != nil {
+				volume := *t.Volume
+				t.Volume = &volume
+			}
 		}
-		if t.Volume != nil {
-			volume := *t.Volume
-			t.Volume = &volume
-		}
+		p.sessionSnapQueue = slices.Clip(queue)
+		p.sessionSnapOrder = slices.Clip(slices.Clone(p.order))
+		p.sessionSnapVer = p.queueVersion
 	}
 	return Session{
-		Queue:    queue,
-		Order:    slices.Clone(p.order),
+		Queue:    p.sessionSnapQueue,
+		Order:    p.sessionSnapOrder,
 		At:       p.at,
 		Shuffle:  p.shuffle,
 		Repeat:   p.repeat,
@@ -1221,6 +1327,10 @@ func (p *Player) Restore(s Session) {
 		seen[i] = true
 	}
 	p.queue, p.order = s.Queue, s.Order
+	p.markQueueChanged()
+	if p.radioIDs != nil {
+		p.indexRadioQueue()
+	}
 	p.shuffle, p.repeat = s.Shuffle, s.Repeat%3
 	p.loadSkipping(s.At, 0, false, time.Duration(s.Position)*time.Millisecond, false)
 }

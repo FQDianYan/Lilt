@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/egoist/mygo/audio"
@@ -57,7 +58,7 @@ func TestQueueReusesCachedQualityFallback(t *testing.T) {
 	})
 	previousLyrics, previousURL := songLyrics, songURL
 	t.Cleanup(func() { songLyrics, songURL = previousLyrics, previousURL })
-	songLyrics = func(int64) (string, string, string, error) { return "", "", "", nil }
+	songLyrics = func(context.Context, int64) (string, string, string, error) { return "", "", "", nil }
 	songURL = func(_ context.Context, _ int64, level, cachedLevel string) (*qqmusic.Stream, error) {
 		if level != "hires" {
 			return nil, errors.New("expected Hi-Res request")
@@ -126,7 +127,7 @@ func testPlayQueueBuffers(t *testing.T, fixture, quality string, info qqmusic.St
 	})
 	origLyrics, origURL := songLyrics, songURL
 	t.Cleanup(func() { songLyrics, songURL = origLyrics, origURL })
-	songLyrics = func(int64) (string, string, string, error) { return "", "", "", nil }
+	songLyrics = func(context.Context, int64) (string, string, string, error) { return "", "", "", nil }
 	info.URL = "https://audio.test/song." + info.Type
 	songURL = func(context.Context, int64, string, string) (*qqmusic.Stream, error) {
 		return &info, nil
@@ -153,6 +154,135 @@ func testPlayQueueBuffers(t *testing.T, fixture, quality string, info qqmusic.St
 	}
 	if p.Playing() || p.Loading() || p.out.Playing() {
 		t.Fatal("buffering started playback after a pause")
+	}
+}
+
+// Skipping cancels the previous song's in-flight cover, lyric and loudness requests.
+func TestPlayerSkipCancelsTrackTasks(t *testing.T) {
+	cover, lyric, loudness, url := fetchCover, songLyrics, songLoudness, songURL
+	t.Cleanup(func() { fetchCover, songLyrics, songLoudness, songURL = cover, lyric, loudness, url })
+	synctest.Test(t, func(t *testing.T) {
+		started, canceled := make(chan string, 3), make(chan string, 3)
+		release := make(chan struct{})
+		defer close(release)
+		wait := func(ctx context.Context, name string) error {
+			started <- name
+			select {
+			case <-ctx.Done():
+				canceled <- name
+				return ctx.Err()
+			case <-release:
+				return errors.New("released by test")
+			}
+		}
+		fetchCover = func(ctx context.Context, _ string) ([]byte, error) {
+			return nil, wait(ctx, "cover")
+		}
+		songLyrics = func(ctx context.Context, id int64) (string, string, string, error) {
+			if id == 1 {
+				return "", "", "", wait(ctx, "lyrics")
+			}
+			return "", "", "", nil
+		}
+		songLoudness = func(ctx context.Context, track qqmusic.Track) (qqmusic.Loudness, error) {
+			if track.ID == 1 {
+				return qqmusic.Loudness{}, wait(ctx, "loudness")
+			}
+			return qqmusic.Loudness{}, nil
+		}
+		songURL = func(ctx context.Context, _ int64, _, _ string) (*qqmusic.Stream, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		p := &Player{post: func(func()) {}, Normalize: func() string { return NormalizeStandard }}
+		defer p.stop()
+		p.PlayQueue([]qqmusic.Track{{ID: 1, Album: qqmusic.Album{PicURL: "https://cover.test/first"}}, {ID: 2}}, 0)
+		synctest.Wait()
+		if len(started) != 3 {
+			t.Fatalf("started %d track tasks, want 3", len(started))
+		}
+		p.Next()
+		synctest.Wait()
+		if len(canceled) != 3 || p.Current().ID != 2 {
+			t.Fatalf("skipped to %v with %d of 3 old tasks canceled", p.Current(), len(canceled))
+		}
+	})
+}
+
+// A radio refill preserves its anchor and admits a manually queued song again only after its last occurrence is removed.
+func TestRadioRefillTracksQueueMembership(t *testing.T) {
+	anchor, repeat, newTrack := qqmusic.Track{ID: 1}, qqmusic.Track{ID: 2}, qqmusic.Track{ID: 3}
+	p := &Player{}
+	p.Cue([]qqmusic.Track{anchor})
+	var deliver func([]qqmusic.Track)
+	p.RadioFrom("Heart Radio", []qqmusic.Track{anchor, repeat}, func(got func([]qqmusic.Track)) { deliver = got })
+	p.PlayNext(repeat)
+	p.Remove(1)
+	deliver([]qqmusic.Track{anchor, repeat, newTrack, newTrack})
+	ids := func() []int64 {
+		var ids []int64
+		for _, track := range p.Queue() {
+			ids = append(ids, track.ID)
+		}
+		return ids
+	}
+	if got := ids(); !slices.Equal(got, []int64{1, 2, 3}) || p.Current().ID != 1 {
+		t.Fatalf("refill queue = %v, current = %v", got, p.Current())
+	}
+	p.Remove(1)
+	deliver([]qqmusic.Track{repeat})
+	if got := ids(); !slices.Equal(got, []int64{1, 3, 2}) {
+		t.Fatalf("queue after removing the final duplicate = %v", got)
+	}
+}
+
+// Changing shuffle or repeat publishes the updated mode and play order even when the queue is empty.
+func TestPlaybackModeChangesNotify(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		tracks []qqmusic.Track
+	}{
+		{name: "empty queue"},
+		{name: "queued tracks", tracks: []qqmusic.Track{{ID: 1}, {ID: 2}, {ID: 3}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := New(func(func()) {})
+			if len(tc.tracks) > 0 {
+				p.Cue(tc.tracks)
+				p.at = 1
+				p.track = &p.queue[p.at]
+			}
+			var wantRepeat RepeatMode
+			var wantShuffle bool
+			var notifications int
+			p.Changed = func() {
+				notifications++
+				if p.Shuffle() != wantShuffle || p.Repeat() != wantRepeat {
+					t.Errorf("notification saw shuffle=%v, repeat=%v, want %v and %v", p.Shuffle(), p.Repeat(), wantShuffle, wantRepeat)
+				}
+				if len(tc.tracks) > 0 {
+					order, at := p.PlayOrder()
+					if wantShuffle && (at != 0 || order[0] != 1) || !wantShuffle && (at != 1 || !slices.Equal(order, []int{0, 1, 2})) {
+						t.Errorf("notification saw order %v at %d with shuffle=%v", order, at, wantShuffle)
+					}
+				}
+			}
+			check := func(change func()) {
+				t.Helper()
+				before := notifications
+				change()
+				if notifications != before+1 {
+					t.Fatalf("got %d notifications for the change, want one", notifications-before)
+				}
+			}
+			wantShuffle = true
+			check(p.ToggleShuffle)
+			wantShuffle = false
+			check(p.ToggleShuffle)
+			for _, wantRepeat = range []RepeatMode{RepeatAll, RepeatOne, RepeatOff} {
+				check(p.CycleRepeat)
+			}
+		})
 	}
 }
 
@@ -422,7 +552,7 @@ func TestRadioRefills(t *testing.T) {
 func TestNextWithoutWrapPlaysTheFollowingTrackOrWaitsForRadio(t *testing.T) {
 	oldLyrics, oldURL := songLyrics, songURL
 	t.Cleanup(func() { songLyrics, songURL = oldLyrics, oldURL })
-	songLyrics = func(int64) (string, string, string, error) { return "", "", "", nil }
+	songLyrics = func(context.Context, int64) (string, string, string, error) { return "", "", "", nil }
 	songURL = func(context.Context, int64, string, string) (*qqmusic.Stream, error) {
 		return nil, errors.New("no audio in this test")
 	}
@@ -460,7 +590,7 @@ func TestNextWithoutWrapPlaysTheFollowingTrackOrWaitsForRadio(t *testing.T) {
 func TestSkippedTracksPlayOnlyWhenSelected(t *testing.T) {
 	oldLyrics, oldURL := songLyrics, songURL
 	t.Cleanup(func() { songLyrics, songURL = oldLyrics, oldURL })
-	songLyrics = func(int64) (string, string, string, error) { return "", "", "", nil }
+	songLyrics = func(context.Context, int64) (string, string, string, error) { return "", "", "", nil }
 	songURL = func(context.Context, int64, string, string) (*qqmusic.Stream, error) {
 		return nil, errors.New("no audio in this test")
 	}
@@ -637,6 +767,25 @@ func TestEndRadio(t *testing.T) {
 	}
 }
 
+// Ending an active radio publishes its changed queue exactly once, even with no feed in progress.
+func TestEndRadioNotifiesChanged(t *testing.T) {
+	p := &Player{at: -1}
+	p.Cue([]qqmusic.Track{{ID: 1}, {ID: 2}, {ID: 3}})
+	p.AttachRadio("fm", func(func([]qqmusic.Track)) { t.Error("unexpected refill") })
+	changed := 0
+	p.Changed = func() {
+		changed++
+		if p.Radio() != "" || len(p.Queue()) != 1 || p.Current().ID != 1 {
+			t.Error("notification ran before the radio exit took effect")
+		}
+	}
+	p.EndRadio()
+	p.EndRadio()
+	if changed != 1 {
+		t.Fatalf("got %d notifications, want one", changed)
+	}
+}
+
 func TestCacheCoversAndLyricsShareSpace(t *testing.T) {
 	dir := t.TempDir()
 	c := NewCache(dir, 500)
@@ -711,6 +860,52 @@ func TestCacheCoversAndLyricsShareSpace(t *testing.T) {
 	}
 }
 
+// Asynchronous cover pruning enforces the cache limit once Wait returns and ignores corrupt entries for LRU touches.
+func TestCacheSchedulePruneAndWait(t *testing.T) {
+	dir := t.TempDir()
+	c := NewCache(dir, 400)
+	// Each cover matches the batch threshold (limit/4 == 100) so the final write always schedules a prune.
+	chunk := bytes.Repeat([]byte("a"), 100)
+	for i := range 6 {
+		url := "https://example.com/c" + strconv.Itoa(i) + ".jpg"
+		if !c.KeepCover(url, chunk) {
+			t.Fatalf("KeepCover %d failed", i)
+		}
+		if i == 0 {
+			old := time.Now().Add(-2 * time.Hour)
+			os.Chtimes(c.coverPath(url), old, old)
+		}
+	}
+	c.Wait()
+	if n := c.Size(); n > 400 {
+		t.Fatalf("size after Wait() = %d, want <= 400", n)
+	}
+	if _, ok := c.LookupCover("https://example.com/c0.jpg"); ok {
+		t.Fatal("oldest cover was not evicted by scheduled prune")
+	}
+
+	// Corrupt JSON lyrics must not refresh their LRU timestamp on failed lookup.
+	badPath := c.lyricPath(999)
+	if err := os.MkdirAll(filepath.Dir(badPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(badPath, []byte("{bad"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-time.Hour).Truncate(time.Second)
+	os.Chtimes(badPath, old, old)
+	if _, ok := c.LookupLyrics(999); ok {
+		t.Fatal("corrupt lyrics unexpectedly loaded")
+	}
+	info, err := os.Stat(badPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.ModTime().Equal(old) {
+		t.Fatalf("corrupt lyrics mtime changed from %v to %v", old, info.ModTime())
+	}
+}
+
 func TestPlayerLoadsCachedCoverAndLyrics(t *testing.T) {
 	audioData, err := os.ReadFile("testdata/seek.mp3")
 	if err != nil {
@@ -736,11 +931,11 @@ func TestPlayerLoadsCachedCoverAndLyrics(t *testing.T) {
 
 	coverCalls, lyricCalls := 0, 0
 	coverBytes := []byte("fake-jpeg-bytes")
-	fetchCover = func(url string) ([]byte, error) {
+	fetchCover = func(_ context.Context, url string) ([]byte, error) {
 		coverCalls++
 		return coverBytes, nil
 	}
-	songLyrics = func(id int64) (string, string, string, error) {
+	songLyrics = func(_ context.Context, id int64) (string, string, string, error) {
 		lyricCalls++
 		return "[00:01.00]line one", "[00:01.00]第一行", "", nil
 	}
@@ -780,11 +975,11 @@ func TestPlayerLoadsCachedCoverAndLyrics(t *testing.T) {
 	}
 
 	// Second play in a new Player with failing network functions must reuse cached cover & lyrics.
-	fetchCover = func(url string) ([]byte, error) {
+	fetchCover = func(_ context.Context, url string) ([]byte, error) {
 		coverCalls++
 		return nil, errors.New("offline")
 	}
-	songLyrics = func(id int64) (string, string, string, error) {
+	songLyrics = func(_ context.Context, id int64) (string, string, string, error) {
 		lyricCalls++
 		return "", "", "", errors.New("offline")
 	}
@@ -946,7 +1141,7 @@ func TestLoadSkippingPausedAndErrorClassification(t *testing.T) {
 
 	origLyrics, origSongURL := songLyrics, songURL
 	t.Cleanup(func() { songLyrics, songURL = origLyrics, origSongURL })
-	songLyrics = func(int64) (string, string, string, error) { return "", "", "", nil }
+	songLyrics = func(_ context.Context, _ int64) (string, string, string, error) { return "", "", "", nil }
 
 	tracks := []qqmusic.Track{
 		{ID: 1, MID: "m1", Name: "一", Duration: 100000},

@@ -177,18 +177,28 @@ func TestHiResLookupCancelsInFlightRequests(t *testing.T) {
 			RememberTracks([]Track{track})
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
+			requestDone := make(chan error, 1)
 			httpClient = &http.Client{Transport: authRoundTripper(func(r *http.Request) (*http.Response, error) {
 				if stage == "FLAC probe" && r.Method == http.MethodPost {
 					return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"code":0,"req_0":{"code":0,"data":{"sip":["https://dl.stream.qqmusic.qq.com/"],"midurlinfo":[{"purl":"RS01fixture.flac"}]}}}`))}, nil
 				}
 				cancel()
-				if !errors.Is(r.Context().Err(), context.Canceled) {
-					t.Fatal("request did not inherit the playback context")
-				}
+				// Shared details have their own context, canceled when the last
+				// caller leaves. The other stages use the caller's context.
+				<-r.Context().Done()
+				requestDone <- r.Context().Err()
 				return nil, r.Context().Err()
 			})}
 			if _, err := SongURLAbove(ctx, track.ID, "hires", "lossless"); !errors.Is(err, context.Canceled) {
 				t.Fatalf("lookup error = %v, want cancellation", err)
+			}
+			select {
+			case err := <-requestDone:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("request error = %v, want cancellation", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("playback cancellation did not stop the request")
 			}
 		})
 	}

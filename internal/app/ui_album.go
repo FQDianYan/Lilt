@@ -1,10 +1,10 @@
 package app
 
 import (
-	"fmt"
 	"strings"
 	"time"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"lilt/internal/qqmusic"
@@ -28,6 +28,7 @@ func (a *app) loadAlbum(id int64) {
 		d = &albumData{}
 		a.albums[id] = d
 	}
+	a.touchAlbumCache(id)
 	if d.album != nil || d.loading {
 		if d.album != nil {
 			a.loadAlbumLike(d)
@@ -49,82 +50,65 @@ func (a *app) loadAlbum(id int64) {
 	}()
 }
 
-func (a *app) albumPage(c *ui.Context) {
+func (a *app) albumPage() {
 	id := a.route.id
 	d := a.albums[id]
 	if d.album == nil {
 		if !d.loading {
-			a.centered(c, d.err, func() { a.loadAlbum(id) })
+			a.centered(d.err, func() { a.loadAlbum(id) })
 			return
 		}
-		s := a.pageShimmer(c)
-		a.trackSkeleton(c, s, false, func(c *ui.Context) { a.playlistHeaderSkeleton(c, s) })
+		s := a.pageShimmer()
+		a.trackSkeleton(s, false, func() { a.playlistHeaderSkeleton(s) })
 		return
 	}
-	a.trackRows(c, d.album.Songs, false, func(c *ui.Context) { a.albumHeader(c, d.album) })
+	a.trackRows(d.album.Songs, false, func() { a.albumHeader(d.album) })
 }
 
-const albumActionIconSize = 20
-
-func (a *app) albumHeader(c *ui.Context, al *qqmusic.AlbumProfile) {
+func (a *app) albumHeader(al *qqmusic.AlbumProfile) {
 	p := a.pal
-	ui.Row(c).Gap(28).AlignItems(ui.End).Padding(0, 0, 26, 0).Children(func() {
-		ui.Box(c).Size(212, 212).Radius(14).Shadow(0, 18, 40, -10, p.cardShade).Children(func() {
-			a.coverFill(c, al.PicURL, 600, 14)
+	ui.Row().Style(style.Gap(28), style.Align(style.End), style.Padding(0, 0, 26, 0)).Children(func() {
+		ui.Box().Style(style.Width(212), style.Height(212)).Style(style.Radius(14), style.Shadow(style.BoxShadow{X: 0, Y: 18, Blur: 40, Spread: -10, Color: p.cardShade})).Children(func() {
+			a.coverFill(al.PicURL, 600, 14)
 		})
-		ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(8).Children(func() {
-			ui.Text(c, "专辑").FontSize(12).FontWeight(600).TextColor(p.accent)
-			ui.Text(c, al.Name).FontSize(30).FontWeight(800).LetterSpacing(-0.6).MaxLines(2).LineHeight(1.2)
-			a.albumMetadata(c, al)
-			a.collectionDescription(c, al.Description)
-			ui.Row(c).Gap(10).AlignItems(ui.Center).Margin(10, 0, 0, 0).Children(func() {
-				if pillButton(c.Key("play"), iconPlay, "播放", p.accent, p.onAccent).Clicked() {
+		ui.Column().Style(style.Grow(1), style.Shrink(1), style.MinWidth(0), style.Gap(8)).Children(func() {
+			ui.Text("专辑").Style(style.FontSize(12), style.FontWeight(600), style.TextColor(p.accent))
+			ui.Text(al.Name).Style(style.FontSize(30), style.FontWeight(800), style.LetterSpacing(-0.6), style.MaxLines(2), style.LineHeight(1.2))
+			a.albumMetaRow(al)
+			a.collectionDescription(al.Description)
+			ui.Row().Style(style.Gap(10), style.Align(style.Center), style.Margin(10, 0, 0, 0)).Children(func() {
+				pillButton(iconPlay, "播放", p.accent, p.onAccent).OnClick(func() {
 					if a.pl.Shuffle() {
 						a.pl.ToggleShuffle()
 					}
 					a.pl.PlayQueue(al.Songs, firstPlayable(al.Songs))
-				}
+				})
 				// Adjacent hit areas keep the icons close without shrinking either target.
-				ui.Row(c.Key("album-icon-actions")).AlignItems(ui.Center).Children(func() {
-					a.albumLikeButton(c, al)
-					a.releaseInfoButton(c, al.Company)
+				ui.Row().Key("album-icon-actions").Style(style.Align(style.Center)).Children(func() {
+					a.albumLikeButton(al)
+					a.releaseInfoButton(al.Company)
 				})
 			})
 		})
 	})
 }
 
-func albumIconButton(c *ui.Context, icon *ui.SVG, color ui.Color, label string, iconY float32) ui.Element {
-	b := roundButton(c, albumActionIconSize, color, label).Size(40, 44).Shrink(0)
-	b.Children(func() {
-		ui.Icon(c, icon).Size(albumActionIconSize, albumActionIconSize).Translate(0, iconY)
+func albumIconButton(key string, icon *ui.SVG, color style.Color, label string, iconY float32) ui.Element {
+	const iconSize = 20
+	c := ui.Current()
+	hover := style.Dynamic(func() style.Attr {
+		return style.Hover(style.Background(radixSage(c.Theme().Dark, 3)))
 	})
-	return b
-}
-
-func (a *app) albumMetadata(c *ui.Context, al *qqmusic.AlbumProfile) {
-	p := a.pal
-	meta := fmt.Sprintf("%d 首", len(al.Songs))
-	if al.PublishTime > 0 {
-		meta = time.UnixMilli(al.PublishTime).Format("2006-01-02") + " · " + meta
-	}
-	if len(al.Artists) > 0 {
-		meta = " · " + meta
-	}
-	ui.RichText(c.Key("album-meta")).Shrink(1).MinWidth(0).FontSize(13).TextColor(p.muted).Children(func() {
-		for i, ar := range al.Artists {
-			if i > 0 {
-				ui.Text(c, ", ")
-			}
-			a.link(c.Key(i), ar.Name, p.muted, p.text, route{page: pageArtist, id: ar.ID})
-		}
-		ui.Text(c, meta)
+	return roundButtonBase(iconSize, color, label).Key(key).
+		Style(style.Width(40), style.Height(44), style.NoShrink(true), hover,
+			ui.Animate(&ui.Transition{Animation: ui.Snappy, Colors: true})).Children(func() {
+		ui.Icon(icon).Style(style.Width(iconSize), style.Height(iconSize), style.Y(iconY))
 	})
 }
 
 // albumGrid shows albums as cards, each opening its page.
-func (a *app) albumGrid(c *ui.Context, albums []qqmusic.AlbumProfile) {
-	ui.Grid(c).Columns(a.columns(c, 156)).GapX(20).GapY(28).Children(func() {
+func (a *app) albumGrid(albums []qqmusic.AlbumProfile) {
+	ui.Box().Style(style.Columns(style.Repeat(a.columns(156), style.Fr(1))), style.GapX(20), style.GapY(28)).Children(func() {
 		var seen map[int64]struct{}
 		for i := range albums {
 			id := albums[i].ID
@@ -136,9 +120,9 @@ func (a *app) albumGrid(c *ui.Context, albums []qqmusic.AlbumProfile) {
 					continue
 				}
 				seen[id] = struct{}{}
-				a.albumCard(c.Key(id), &albums[i])
+				a.albumCard(&albums[i])
 			} else {
-				a.albumCard(c.Key(i), &albums[i])
+				a.albumCard(&albums[i])
 			}
 		}
 	})
@@ -146,22 +130,14 @@ func (a *app) albumGrid(c *ui.Context, albums []qqmusic.AlbumProfile) {
 
 // albumCard is an album's cover, lifting under the pointer, over its name
 // and the year it came out.
-func (a *app) albumCard(c *ui.Context, al *qqmusic.AlbumProfile) {
+func (a *app) albumCard(al *qqmusic.AlbumProfile) {
 	p := a.pal
-	card := ui.ButtonBase(c).Column().Gap(10).AlignItems(ui.Stretch).FocusRing(false).Label(al.Name)
-	hovered := card.Hovered()
+	card := ui.ButtonBase().Style(style.Direction(style.Vertical), style.Gap(10), style.Align(style.Stretch)).FocusRing(false).Label(al.Name)
+	hovered := ui.NewSignal(false)
+	card.OnHover(hovered.Set)
 	card.Children(func() {
-		art := ui.Box(c).AspectRatio(1).Radius(10)
-		lift := ui.Pose{}
-		if hovered {
-			lift = ui.Pose{Y: -3}
-			art.Shadow(0, 12, 28, -6, p.cardShade)
-		} else {
-			art.Shadow(0, 2, 8, -2, p.cardShade)
-		}
-		art.AnimatePose(lift, ui.Snappy)
-		art.Children(func() { a.coverFill(c, al.PicURL, 400, 10) })
-		ui.Text(c, al.Name).FontSize(13).FontWeight(500).MaxLines(2).LineHeight(1.35)
+		a.liftingCover(hovered.Get).Children(func() { a.coverFill(al.PicURL, 400, 10) })
+		ui.Text(al.Name).Style(style.FontSize(13), style.FontWeight(500), style.MaxLines(2), style.LineHeight(1.35))
 		var meta []string
 		if a.route.page != pageArtist {
 			meta = append(meta, al.ArtistNames())
@@ -169,9 +145,9 @@ func (a *app) albumCard(c *ui.Context, al *qqmusic.AlbumProfile) {
 		if al.PublishTime > 0 {
 			meta = append(meta, time.UnixMilli(al.PublishTime).Format("2006"))
 		}
-		ui.Text(c, strings.Join(meta, " · ")).FontSize(12).TextColor(p.muted).SingleLine().Margin(-6, 0, 0, 0)
+		ui.Text(strings.Join(meta, " · ")).Style(style.FontSize(12), style.TextColor(p.muted), style.SingleLine(true), style.Margin(-6, 0, 0, 0))
 	})
-	if card.Clicked() {
+	card.OnClick(func() {
 		a.open(route{page: pageAlbum, id: al.ID})
-	}
+	})
 }

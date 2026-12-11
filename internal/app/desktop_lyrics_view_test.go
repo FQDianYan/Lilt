@@ -9,11 +9,28 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/audio"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"lilt/internal/lyrics"
 	"lilt/internal/qqmusic"
 )
+
+// An unrelated app update does not repaint the paused desktop lyrics.
+func TestDesktopLyricsIgnoreUnrelatedUpdates(t *testing.T) {
+	a, d := desktopLyricsViewFixture()
+	a.pl.SetLyrics(lyrics.Build("", "", "[1000,3000]唱(1000,3000)"))
+	a.pl.Seek(2 * time.Second)
+	tt := ui.NewTester(d.view, 760, 180)
+	tt.Advance(time.Second)
+	before := tt.Stats().Painted
+	a.refreshView()
+	d.refreshView()
+	tt.Advance(0)
+	if tt.Stats().Painted != before {
+		t.Error("an unchanged desktop lyric presentation repainted")
+	}
+}
 
 // Instrumental gaps used to clear the current line; retain it until its successor starts.
 func TestDesktopLyricTimeline(t *testing.T) {
@@ -100,7 +117,7 @@ func TestDesktopLyricInterludeRetainsTranslation(t *testing.T) {
 func TestDesktopLyricsLockedPreservesTransparency(t *testing.T) {
 	_, d := desktopLyricsViewFixture()
 	tt := ui.NewTester(d.view, 760, 180)
-	tt.Move(200, 80)
+	tt.MoveTo(ui.Point{X: 200, Y: 80})
 	tt.Frame()
 	frame := tt.Image()
 	if _, _, _, a := frame.At(8, 100).RGBA(); a == 0 {
@@ -193,15 +210,17 @@ func TestDesktopLyricsTransitionFrames(t *testing.T) {
 			var state desktopLyricViewState
 			state.previous = desktopLyricContent{text: scene.previous, preview: scene.prevPreview, activeRow: 1}
 			started := false
-			tt := ui.NewTester(func(c *ui.Context) {
+			tt := ui.NewTester(func() {
+				c := ui.Current()
 				if !started {
 					state.changed, started = c.Now(), true
 				}
-				previous := desktopLyricsLayouts(c, desktopLyricContent{text: scene.previous, preview: scene.prevPreview, activeRow: 1}, 0, 32, 432, radixPaper)
-				current := desktopLyricsLayouts(c, desktopLyricContent{text: scene.current, preview: scene.currPreview, translation: scene.translation}, 0, 32, 432, radixPaper)
-				blend := state.blend(c)
-				ui.Box(c).Fill().Background(radixSage(false, 2)).PaddingX(24).Children(func() {
-					drawDesktopLyricLayers(c, current, previous, 140, blend)
+				var cache externalLyricLayoutCache
+				previous := cache.desktopLayoutsDefault(desktopLyricContent{text: scene.previous, preview: scene.prevPreview, activeRow: 1}, 0, 32, 432, radixPaper)
+				current := cache.desktopLayoutsDefault(desktopLyricContent{text: scene.current, preview: scene.currPreview, translation: scene.translation}, 0, 32, 432, radixPaper)
+				blend := state.blend(c.Now())
+				ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(radixSage(false, 2)), s.Padding(0, 24, 0, 24)).Children(func() {
+					drawDesktopLyricLayers(current, previous, 140, blend)
 				})
 			}, 480, 168)
 			tt.Frame()
@@ -240,7 +259,7 @@ func desktopLyricsViewFixture() (*app, *desktopLyrics) {
 func TestDesktopLyricsViewActions(t *testing.T) {
 	a, d := desktopLyricsViewFixture()
 	tt := ui.NewTester(d.view, 760, 180)
-	tt.Move(200, 80)
+	tt.MoveTo(ui.Point{X: 200, Y: 80})
 	tt.Frame()
 	before := d.fontSize()
 	if err := tt.Click("增大桌面歌词字号"); err != nil {
@@ -263,7 +282,7 @@ func TestDesktopLyricsViewActions(t *testing.T) {
 	}
 	d.setLocked(false)
 	tt.Frame()
-	tt.Move(200, 80)
+	tt.MoveTo(ui.Point{X: 200, Y: 80})
 	tt.Frame()
 	if err := tt.Click("关闭桌面歌词"); err != nil {
 		t.Fatal(err)
@@ -281,7 +300,7 @@ func TestDesktopLyricsViewPause(t *testing.T) {
 	defer out.Close()
 	a.pl.Attach(out)
 	tt := ui.NewTester(d.view, 760, 180)
-	tt.Move(200, 80)
+	tt.MoveTo(ui.Point{X: 200, Y: 80})
 	tt.Frame()
 	if err := tt.Click("播放/暂停"); err != nil {
 		t.Fatal(err)
@@ -295,11 +314,11 @@ func TestDesktopLyricsViewPause(t *testing.T) {
 func TestDesktopLyricsViewResize(t *testing.T) {
 	a, d := desktopLyricsViewFixture()
 	tt := ui.NewTester(d.view, 760, 180)
-	tt.Move(750, 100)
+	tt.MoveTo(ui.Point{X: 750, Y: 100})
 	tt.Frame()
-	tt.Press(750, 100)
-	tt.Move(710, 100)
-	tt.Release(710, 100)
+	tt.Press(ui.Point{X: 750, Y: 100}, 0)
+	tt.MoveTo(ui.Point{X: 710, Y: 100})
+	tt.Release(ui.Point{X: 710, Y: 100})
 	if d.width >= desktopLyricsWidth {
 		t.Fatalf("drag left did not narrow the window: %v", d.width)
 	}
@@ -352,12 +371,12 @@ func TestDesktopLyricsFrames(t *testing.T) {
 			a.settings.DesktopLyricsColor = scene.color
 			a.pl.SetLyrics(lyrics.Build(scene.text, scene.translation, scene.qrc))
 			a.pl.Seek(scene.position)
-			tt := ui.NewTester(func(c *ui.Context) {
-				ui.Box(c).Fill().Background(radixGray(scene.dark, 2)).Children(func() { d.view(c) })
-			}, scene.width, 240)
-			tt.Move(-10, -10)
+			tt := ui.NewTester(func() {
+				ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(radixGray(scene.dark, 2))).Children(func() { d.view() })
+			}, float32(scene.width), 240)
+			tt.MoveTo(ui.Point{X: -10, Y: -10})
 			if scene.hover {
-				tt.Move(200, 80)
+				tt.MoveTo(ui.Point{X: 200, Y: 80})
 			}
 			tt.Advance(time.Second)
 			file, err := os.Create(filepath.Join(dir, "desktop-lyrics-"+scene.name+".png"))
@@ -506,11 +525,8 @@ func TestDesktopLyricDoubleLineWordRowAlternation(t *testing.T) {
 	if !state.changed.IsZero() || state.rowChanged.IsZero() {
 		t.Fatalf("row 1 -> row 2 within same pair triggered block transition or missed row switch: changed=%v rowChanged=%v", state.changed, state.rowChanged)
 	}
-	var layout desktopLyricLayouts
-	tt := ui.NewTester(func(c *ui.Context) {
-		layout = desktopLyricsLayoutsAt(c, row2, 4500*time.Millisecond, 32, 400, radixPaper, 1)
-	}, 440, 180)
-	tt.Frame()
+	var cache externalLyricLayoutCache
+	layout := cache.desktopLayoutsDefault(row2, 4500*time.Millisecond, 32, 400, radixPaper)
 	if layout.wordColors[0] != desktopLyricWordColor(radixPaper, 1) || layout.wordColors[1] != desktopLyricWordColor(radixPaper, 1) {
 		t.Fatalf("row 1 did not stay bright while row 2 sings: %+v", layout.wordColors)
 	}
@@ -533,23 +549,16 @@ func TestDesktopLyricDoubleLineLrcRowReveal(t *testing.T) {
 	row1 := desktopLyricAt(lines, true, 2*time.Second, true)
 	row2 := desktopLyricAt(lines, true, 6*time.Second, true)
 	var state desktopLyricViewState
-	started := false
-	reveals := []float32{}
-	tt := ui.NewTester(func(c *ui.Context) {
-		if !started {
-			state.step(1, "", 0, row1, 2*time.Second, c.Now().Add(-4*time.Second), true, false)
-			state.step(1, "", 0, row2, 6*time.Second, c.Now(), true, false)
-			started = true
-		}
-		reveals = append(reveals, state.rowReveal(c, row2.activeRow, row2.secondaryLine.Timed))
-	}, 200, 100)
-	tt.Frame()
-	tt.Advance(desktopLyricsRowFade / 2)
-	tt.Advance(desktopLyricsRowFade)
-	if len(reveals) < 3 || reveals[0] >= 0.2 || reveals[len(reveals)-1] != 1 {
-		t.Fatalf("LRC row 2 reveal did not ease from 0 to 1: %v", reveals)
+	start := time.Unix(4, 0)
+	state.step(1, "", 0, row1, 2*time.Second, start.Add(-4*time.Second), true, false)
+	state.step(1, "", 0, row2, 6*time.Second, start, true, false)
+	reveal := func(elapsed time.Duration) float32 {
+		return state.rowReveal(start.Add(elapsed), row2.activeRow, row2.secondaryLine.Timed)
 	}
-	state.step(1, "", 0, row2, 6500*time.Millisecond, time.Now(), true, true)
+	if initial, middle, settled := reveal(0), reveal(desktopLyricsRowFade/2), reveal(desktopLyricsRowFade); initial != 0 || middle <= 0 || middle >= 1 || settled != 1 {
+		t.Fatalf("LRC row 2 reveal did not ease from 0 to 1: %v, %v, %v", initial, middle, settled)
+	}
+	state.step(1, "", 0, row2, 6500*time.Millisecond, start.Add(500*time.Millisecond), true, true)
 	if !state.rowChanged.IsZero() {
 		t.Fatal("ReduceMotion did not cancel in-flight row reveal")
 	}

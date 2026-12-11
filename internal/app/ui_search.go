@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"lilt/internal/qqmusic"
@@ -75,6 +76,7 @@ func (a *app) searchFor(r route) {
 // loadSearch loads the first page of a search, unless it has, or again.
 func (a *app) loadSearch(r route, again bool) {
 	if d := a.searches[r]; d != nil && !again {
+		a.touchSearchCache(r)
 		// A failed first page is not a cached result. Reopening it retries,
 		// while loaded pages (including failed pagination) and active loads stay.
 		// The listener's playlists may have changed since, so their songs are
@@ -85,6 +87,7 @@ func (a *app) loadSearch(r route, again bool) {
 	}
 	d := &searchData{}
 	a.searches[r] = d
+	a.touchSearchCache(r)
 	a.moreResults(r, d)
 }
 
@@ -135,82 +138,101 @@ func (d *searchData) finishPage(res qqmusic.SearchResult, err error) {
 }
 
 // searchMine finds the songs of the listener's playlists that match r's
-// query, loading first those playlists not loaded yet. Those that fail to
-// load leave an error under the songs found in the rest, to retry.
+// query, loading first those playlists not loaded yet. Matching runs off the
+// UI thread so searching large cached playlists never hitches scrolling or typing.
 func (a *app) searchMine(r route, d *searchData) {
 	if a.profile == nil {
 		d.page = paged{loaded: true}
 		return
 	}
+	order := make([]int64, len(a.mine))
+	cached := make(map[int64]*qqmusic.Playlist, len(a.mine))
 	var missing []int64
-	for _, pl := range a.mine {
-		if a.playlists[pl.ID] == nil {
+	for i, pl := range a.mine {
+		order[i] = pl.ID
+		if p := a.playlists[pl.ID]; p != nil {
+			cached[pl.ID] = p
+		} else {
 			missing = append(missing, pl.ID)
 		}
 	}
-	finish := func(extra map[int64]*qqmusic.Playlist, failed int) {
-		lists := make([]*qqmusic.Playlist, 0, len(a.mine))
-		for _, pl := range a.mine {
-			if p := a.playlists[pl.ID]; p != nil {
-				lists = append(lists, p)
-			} else if p := extra[pl.ID]; p != nil {
-				lists = append(lists, p)
-			}
+	apply := func(songs []qqmusic.Track, failed int) {
+		if cur := a.searches[r]; cur != nil && cur != d {
+			return
 		}
-		songs := mineMatches(lists, r.query)
 		d.res = qqmusic.SearchResult{Songs: songs, Total: len(songs)}
 		d.page = paged{loaded: true}
 		if failed > 0 {
 			d.page.err = fmt.Sprintf("%d 个歌单加载失败", failed)
 		}
 	}
-	if len(missing) == 0 {
-		finish(nil, 0)
+	buildLists := func(extra map[int64]*qqmusic.Playlist) []*qqmusic.Playlist {
+		lists := make([]*qqmusic.Playlist, 0, len(order))
+		for _, id := range order {
+			if p := cached[id]; p != nil {
+				lists = append(lists, p)
+			} else if p := extra[id]; p != nil {
+				lists = append(lists, p)
+			}
+		}
+		return lists
+	}
+	if len(missing) == 0 && a.win == nil && a.postFn == nil {
+		apply(mineMatches(buildLists(nil), r.query), 0)
 		return
 	}
 	d.page.loading, d.page.err = true, ""
 	fetch := mineDetail
 	cache := a.pl.Cache
 	go func() {
-		loaded := make([]*qqmusic.Playlist, len(missing))
-		// A few at a time, so a long list of playlists doesn't flood QQ Music.
-		slots := make(chan struct{}, 4)
-		var wg sync.WaitGroup
-		for i, id := range missing {
-			wg.Add(1)
-			slots <- struct{}{}
-			go func() {
-				defer func() { <-slots; wg.Done() }()
-				if cache != nil {
-					if cachedPl, _, ok := cache.LookupPlaylist(id); ok {
-						qqmusic.RememberTracks(cachedPl.Tracks)
-						loaded[i] = cachedPl
-						return
+		var loaded []*qqmusic.Playlist
+		if len(missing) > 0 {
+			loaded = make([]*qqmusic.Playlist, len(missing))
+			// A few at a time, so a long list of playlists doesn't flood QQ Music.
+			slots := make(chan struct{}, 4)
+			var wg sync.WaitGroup
+			for i, id := range missing {
+				wg.Add(1)
+				slots <- struct{}{}
+				go func() {
+					defer func() { <-slots; wg.Done() }()
+					if cache != nil {
+						if cachedPl, _, ok := cache.LookupPlaylist(id); ok {
+							qqmusic.RememberTracks(cachedPl.Tracks)
+							loaded[i] = cachedPl
+							return
+						}
 					}
-				}
-				if pl, err := fetch(id); err == nil {
-					if cache != nil && pl != nil {
-						cache.KeepPlaylist(pl)
+					if pl, err := fetch(id); err == nil {
+						if cache != nil && pl != nil {
+							cache.KeepPlaylist(pl)
+						}
+						loaded[i] = pl
 					}
-					loaded[i] = pl
-				}
-			}()
+				}()
+			}
+			wg.Wait()
 		}
-		wg.Wait()
-		a.post(func() {
-			failed := 0
-			extra := make(map[int64]*qqmusic.Playlist, len(missing))
+		failed := 0
+		var extra map[int64]*qqmusic.Playlist
+		if len(loaded) > 0 {
+			extra = make(map[int64]*qqmusic.Playlist, len(missing))
 			for i, pl := range loaded {
 				if pl == nil {
 					failed++
 					continue
 				}
 				extra[missing[i]] = pl
-				if a.playlists[missing[i]] == nil && len(a.playlists) < maxCachedPlaylists {
+			}
+		}
+		songs := mineMatches(buildLists(extra), r.query)
+		a.post(func() {
+			for i, pl := range loaded {
+				if pl != nil && a.playlists[missing[i]] == nil && len(a.playlists) < maxCachedPlaylists {
 					a.putPlaylist(pl)
 				}
 			}
-			finish(extra, failed)
+			apply(songs, failed)
 		})
 	}()
 }
@@ -292,65 +314,61 @@ func (a *app) clearSearchHistory() {
 	a.settings.save()
 }
 
-func (a *app) searchPage(c *ui.Context) {
+func (a *app) searchPage() {
 	r := a.route
 	d := a.searches[r]
-	header := func(c *ui.Context) { a.searchHeader(c, d) }
+	header := func() { a.searchHeader(d) }
 	more := func() { a.moreResults(r, d) }
 	if r.kind == qqmusic.SearchSongs || r.kind == searchMine {
 		if !d.page.loaded && d.page.loading {
-			a.trackSkeleton(c, a.pageShimmer(c), true, header)
+			a.trackSkeleton(a.pageShimmer(), true, header)
 			return
 		}
-		a.trackRows(c, d.res.Songs, true, header, func(c *ui.Context) {
-			a.pageFoot(c, &d.page, more)
-			a.searchEmpty(c, d)
+		a.trackRows(d.res.Songs, true, header, func() {
+			a.pageFoot(&d.page, more)
+			a.searchEmpty(d)
 		})
 		return
 	}
-	a.scrollPageRows(c, func(allowHover bool, glide *hoverGlideTarget) {
-		header(c)
+	a.scrollPageRows(func(allowHover func() bool, glide *hoverGlideTarget) {
+		header()
 		res := &d.res
 		switch r.kind {
 		case qqmusic.SearchArtists:
-			ui.Grid(c).Columns(a.columns(c, 132)).GapX(20).GapY(28).Children(func() {
+			ui.Box().Style(style.Columns(style.Repeat(a.columns(132), style.Fr(1))), style.GapX(20), style.GapY(28)).Children(func() {
 				for i := range res.Artists {
-					a.artistCard(c.Key(res.Artists[i].ID), &res.Artists[i])
+					a.artistCard(&res.Artists[i])
 				}
 			})
 		case qqmusic.SearchAlbums:
-			a.albumGrid(c, res.Albums)
+			a.albumGrid(res.Albums)
 		case qqmusic.SearchUsers:
 			for i := range res.Users {
-				a.userRow(c.Key(res.Users[i].UserID), &res.Users[i], allowHover, glide)
-			}
-		case qqmusic.SearchPodcasts:
-			for i := range res.Podcasts {
-				a.podcastRow(c.Key(res.Podcasts[i].ID), &res.Podcasts[i], allowHover, glide)
+				a.userRow(&res.Users[i], allowHover, glide)
 			}
 		}
 		if !d.page.loaded && d.page.loading {
-			a.playlistCardsSkeleton(c, a.pageShimmer(c), a.columns(c, 156), 156, false)
+			a.playlistCardsSkeleton(a.pageShimmer(), a.columns(156), 156, false)
 			return
 		}
-		a.pageFoot(c, &d.page, more)
-		a.searchEmpty(c, d)
+		a.pageFoot(&d.page, more)
+		a.searchEmpty(d)
 	})
 }
 
-func (a *app) searchEmpty(c *ui.Context, d *searchData) {
+func (a *app) searchEmpty(d *searchData) {
 	if d.page.loaded && d.res.Len() == 0 {
 		if a.route.kind == searchMine && a.profile == nil {
-			a.empty(c, "登录后即可搜索我的歌单")
+			a.empty("登录后即可搜索我的歌单")
 			return
 		}
-		a.empty(c, "没有找到相关结果")
+		a.empty("没有找到相关结果")
 	}
 }
 
 // searchHeader is what was searched for, how many it found, and the tabs
 // of what it may look for instead.
-func (a *app) searchHeader(c *ui.Context, d *searchData) {
+func (a *app) searchHeader(d *searchData) {
 	r := a.route
 	sub := "搜索"
 	at := 0
@@ -362,39 +380,40 @@ func (a *app) searchHeader(c *ui.Context, d *searchData) {
 			}
 		}
 	}
-	a.heading(c, "“"+r.query+"”", sub)
-	ui.Row(c).Margin(0, 0, 18, 0).Children(func() {
+	a.heading("“"+r.query+"”", sub)
+	ui.Row().Style(style.Margin(0, 0, 18, 0)).Children(func() {
 		labels := make([]string, len(searchKinds))
 		for i, k := range searchKinds {
 			labels[i] = k.label
 		}
-		if segmented(c.Key("kind"), &at, labels...) {
+		segmented(&at, func() {
 			r.kind = searchKinds[at].kind
 			a.show(r)
-		}
+		}, labels...)
 	})
 }
 
 // artistCard is an artist's round photo over their name, opening their page.
-func (a *app) artistCard(c *ui.Context, ar *qqmusic.ArtistProfile) {
+func (a *app) artistCard(ar *qqmusic.ArtistProfile) {
 	p := a.pal
-	card := ui.ButtonBase(c).Column().Gap(10).AlignItems(ui.Stretch).FocusRing(false).Label(ar.Name)
-	hovered := card.Hovered()
+	card := ui.ButtonBase().Style(style.Direction(style.Vertical), style.Gap(10), style.Align(style.Stretch)).FocusRing(false).Label(ar.Name)
+	hovered := ui.NewSignal(false)
+	card.OnHover(hovered.Set)
 	card.Children(func() {
 		photo := ar.Avatar
 		if photo == "" {
 			photo = ar.PicURL
 		}
-		art := ui.Box(c).AspectRatio(1).Radius(999)
-		if hovered {
-			art.Shadow(0, 12, 28, -6, p.cardShade)
-		} else {
-			art.Shadow(0, 2, 8, -2, p.cardShade)
-		}
-		art.Children(func() { a.coverFill(c, photo, 400, 999) })
-		ui.Text(c, ar.Name).FontSize(13).FontWeight(500).SingleLine().AlignSelf(ui.Center)
+		art := ui.Box().Style(style.AspectRatio(1), style.Radius(999), style.Shadow(func() style.BoxShadow {
+			if hovered.Get() {
+				return style.BoxShadow{Y: 12, Blur: 28, Spread: -6, Color: p.cardShade}
+			}
+			return style.BoxShadow{Y: 2, Blur: 8, Spread: -2, Color: p.cardShade}
+		}))
+		art.Children(func() { a.coverFill(photo, 400, 999) })
+		ui.Text(ar.Name).Style(style.FontSize(13), style.FontWeight(500), style.SingleLine(true), style.AlignSelf(style.Center))
 	})
-	if card.Clicked() {
+	card.OnClick(func() {
 		a.open(route{page: pageArtist, id: ar.ID})
-	}
+	})
 }

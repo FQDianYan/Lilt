@@ -23,8 +23,6 @@ const (
 	pageArtist
 	pageAlbum
 	pageUser
-	pagePodcast
-	pagePodcasts
 	pagePurchased
 	pageSettings
 	pageSongShelf
@@ -33,7 +31,7 @@ const (
 
 type route struct {
 	page pageKind
-	// id is the playlist, artist, album, user or podcast the page shows.
+	// id is the playlist, artist, album or user the page shows.
 	id int64
 	// query and kind are what a search page searched for.
 	query string
@@ -47,7 +45,7 @@ type route struct {
 // pageScrollState belongs to one route; MyGo's list and scroll state keep stable identities.
 type pageScrollState struct {
 	tracks listScrollState
-	scroll ui.ScrollState
+	scroll *ui.ScrollState
 }
 
 func (a *app) pageState() *pageScrollState {
@@ -56,7 +54,7 @@ func (a *app) pageState() *pageScrollState {
 	}
 	state := a.pageStates[a.route]
 	if state == nil {
-		state = &pageScrollState{}
+		state = &pageScrollState{scroll: ui.NewScrollState()}
 		a.pageStates[a.route] = state
 	}
 	return state
@@ -66,7 +64,11 @@ func (a *app) pageState() *pageScrollState {
 // on the main thread: by the views, and by goroutines through post.
 // sessionWrites owns the synchronized state of its persistence worker.
 type app struct {
+	viewChanges   *ui.Signal[uint64]
+	artChanges    *ui.Signal[uint64]
+	volumeChanges *ui.Signal[float64]
 	win           *mygo.Window
+	mainHidden    bool
 	notch         *notch
 	desktopLyrics *desktopLyrics
 	taskbarLyrics *taskbarLyrics
@@ -75,6 +77,9 @@ type app struct {
 	art           *artCache
 	pl            *player.Player
 	pal           palette
+
+	refreshWindowChrome func()
+	systemAppearance    mygo.ThemeSource
 
 	route   route
 	history []route
@@ -87,32 +92,29 @@ type app struct {
 	shelfPagers    map[*qqmusic.SongShelf]*songShelfPager
 	login          loginState
 	accountRestore accountRestoreState
-	accountOpen    bool           // the dropdown of the account row shows
-	naming         nameDialog     // the name of a playlist asked for
-	deleting       deleteDialog   // whether to delete a playlist, asked
-	liked          map[int64]bool // the songs the listener likes
+	accountOpen    *ui.Signal[bool] // the dropdown of the account row shows
+	naming         nameDialog       // the name of a playlist asked for
+	deleting       deleteDialog     // whether to delete a playlist, asked
+	liked          map[int64]bool   // the songs the listener likes
 	likeGen        map[int64]int
 	likedAlbums    *likedAlbumData
 	likedScroll    likedScrollState
 	toast          string   // a message to show once
 	picked         pickedUp // the song a login picked up, waiting to play
 
-	// The episodes the listener likes, and doesn't, as far as NetEase has
-	// answered, and those asked about: see ui_like.go.
-	likedPrograms, askedPrograms map[int64]bool
-	programLikeGen               map[int64]int
-
 	daily         []qqmusic.Track
 	dailySpin     spinState          // the record on the daily card
 	dailyBars     barState           // the bars on its play button
 	dailyBackdrop dailyBackdropCache // cached shader backdrop for the home daily card
-	featured    []qqmusic.Playlist
-	charts      []qqmusic.Playlist
-	homeErr     string
-	homeLoading bool
-	homeAt      time.Time // when what the home page shows was asked for
-	homeGen     int
-	square      squareState
+	featured      []qqmusic.Playlist
+	charts        []qqmusic.Playlist
+	homeErr       string
+	homeLoading   bool
+	homeAt        time.Time // when what the home page shows was asked for
+	homeGen       int
+	homeCache     homeCacheState
+	homeWriter    homeCacheWriter
+	square        squareState
 
 	playlists       map[int64]*qqmusic.Playlist
 	playlistLRU     []int64
@@ -130,57 +132,56 @@ type app struct {
 	artistTab       int // what an artist's page lists: artistHot, artistLatest, artistAlbums or artistEvents
 	albums          map[int64]*albumData
 	users           map[int64]*userData
-	podcasts        map[int64]*podcastData
-	podcastTab      *podcastTab // the podcasts tab's lists
 	purchased       [2]*purchasedData
 	purchasedScroll [2]listScrollState
 	purchasedEpoch  int
 	purchasedWrites [2]purchasedCacheWriter
 	// Each page keeps its place when navigating or while Now Playing covers it.
 	pageStates map[route]*pageScrollState
-	navScroll  ui.ScrollState
+	pageLRU    visitedPageLRU
+	navScroll  *ui.ScrollState
 
 	mineCollapsed, savedCollapsed bool
 
 	query         string
-	searchBox     ui.Handle
-	historyScroll ui.ScrollState
+	searchBox     ui.Element
+	searchDraft   *ui.Signal[string]
+	historyScroll *ui.ScrollState
 	searches      map[route]*searchData // the results of each search, by its page
 	searched      route                 // the search last shown, which the sidebar goes back to
 	suggestions   suggestState          // what the search field's query may be after
 
-	nowPlaying    bool
-	npOpen        bool    // Now Playing as it last showed: open or not
-	npT           float32 // how far open Now Playing last showed, 0 to 1
-	npShift       float32 // how far down it showed while pulled
-	npPull        float32 // how far the pointer has pulled it down
-	npHeld        bool    // whether the pointer is pulling it
-	npStill       bool    // reduced motion: fade in place
-	npFrom        ui.Rect // the player bar's cover, which it grows out of
-	npPane        int     // paneLyrics, paneQueue, paneStage, paneComments, paneProgram or paneCaptions
-	npPaneTop     float32 // how far the cover beside the pane starts below its top
-	lyricScroll   ui.ScrollState
-	lyricGlide    lyricGlide
-	lyricAt       int
-	lyricBrowse   bool // the listener scrolled the lyrics: they stay put until told to follow again
-	lyricResume   bool // re-anchor following lyrics after the window restores its layout
-	lyricResumeAt time.Time
-	lyricTrack    int64
-	lyricSize     float32   // size used for the preceding lyrics layout
-	lyricFont     string    // font used for the preceding lyrics layout
-	lyricSizeAt   time.Time // frame in which the lyrics changed size
-	queueList     ui.ListState
-	queueAt       int // the row of the queue pane last scrolled to, -1 while it is hidden
-	comments      commentState
-	tabCount      rollState // the count on the comments' tab, as it rolls
+	nowPlaying  bool
+	npView      *nowPlayingState
+	npOpen      bool    // Now Playing as it last showed: open or not
+	npT         float32 // how far open Now Playing last showed, 0 to 1
+	npShift     float32 // how far down it showed while pulled
+	npPull      float32 // how far the pointer has pulled it down
+	npHeld      bool    // whether the pointer is pulling it
+	npStill     bool    // reduced motion: fade in place
+	npFrom      ui.Rect // the player bar's cover, which it grows out of
+	npPane      int
+	npPaneTop   float32 // how far the cover beside the pane starts below its top
+	lyricScroll *ui.ScrollState
+	lyricAt     int
+	lyricBrowse bool // the listener scrolled the lyrics: they stay put until told to follow again
+	lyricResume bool // re-anchor following lyrics after the window restores its layout
+	lyricTrack  int64
+	lyricSize   float32   // size used for the preceding lyrics layout
+	lyricFont   string    // font used for the preceding lyrics layout
+	lyricSizeAt time.Time // frame in which the lyrics changed size
+	queueList   *ui.ScrollState
+	queueAt     int // the row of the queue pane last scrolled to, -1 while it is hidden
+	comments    commentState
+	tabCount    rollState // the count on the comments' tab, as it rolls
 
 	stageStyleOpen    bool // the stage's effect menu shows
 	lyricsSizeOpen    bool // the scrolling lyrics' size popover shows
 	lyricsSizeDirty   bool // lyric size changed while dragging and awaits release to save
-	lyricsSizeTrigger ui.Handle
+	lyricsSizeTrigger ui.Element
 
 	queueOpen    bool // the player bar's floating queue shows
-	queuePopup   ui.ListState
+	queuePopup   *ui.ScrollState
 	queuePopupAt int // the floating queue's last followed row, reset when opened
 
 	fmMode        int    // the FM mode chosen, in fmModes
@@ -194,28 +195,30 @@ type app struct {
 	volumeOpen bool // the volume popover of the player bar shows
 	mutedFrom  float64
 
-	rowBars barState
-	// underTop and underBottom say whether the page has content under its
-	// bars, which show their scroll edges then.
-	underTop, underBottom bool
-	barScrub              scrubState
-	npScrub               scrubState
-	backdropCache         backdropCache // the backdrop of Now Playing, as last painted
-	npArt                 *artwork      // the cover whose colors Now Playing shows
-	npCoverState          coverState    // the cover of Now Playing, as it is tilted and flicked
-	wallState             wallState     // the wall of the queue's covers, as it is dragged
-	quiet                 quietState    // the quiet parts of the song playing, for its hot comments
-	captions              captionState  // the episode playing's captions, and the model that writes them
-	sig                   playerSig
-	quitting              bool
+	rowBars          barState
+	activePageScroll *ui.Signal[*ui.ScrollState]
+	collectionTabs   *ui.Animated
+	barScrub         scrubState
+	npScrub          scrubState
+	backdropCache    backdropCache // the backdrop of Now Playing, as last painted
+	npArt            *artwork      // the cover whose colors Now Playing shows
+	npCoverState     coverState    // the cover of Now Playing, as it is tilted and flicked
+	wallState        wallState     // the wall of the queue's covers, as it is dragged
+	quiet            quietState    // the quiet parts of the song playing, for its hot comments
+	sig              playerSig
+	quitting         bool
 
 	settings                      settings
 	settingsWin                   *mygo.Window
-	settingsPane                  ui.Handle
+	settingsPane                  ui.Element
 	cacheUsed                     int64  // the bytes the song cache takes, -1 until measured
 	cacheDirError                 string // a directory selection that could not be applied
-	cacheMoving                   bool   // startup migration finishes before playback is restored
+	cacheMoving                   bool
 	cacheMoveDone, cacheMoveTotal int64
+	cacheMovePhase                cacheMovePhase
+	cacheMoveTarget               string
+	cacheMoveEpoch                uint64
+	cacheMoveTimer                *time.Timer
 	update                        appUpdate
 
 	restored      bool // playback picked up where it was left
@@ -223,11 +226,79 @@ type app struct {
 	sessionDue    bool // a save of the session is due
 }
 
-// post runs fn on the main thread and redraws both windows. Without a
+// viewRevision makes a binding follow changes to main-thread app data.
+func (a *app) viewRevision() uint64 {
+	if a.viewChanges == nil {
+		a.viewChanges = ui.NewSignal(uint64(0))
+	}
+	return a.viewChanges.Get()
+}
+
+func (a *app) refreshView() {
+	if a.volumeChanges != nil && a.volumeChanges.Peek() != a.volume {
+		a.volumeChanges.Set(a.volume)
+	}
+	if a.viewChanges != nil {
+		a.viewChanges.Set(a.viewChanges.Peek() + 1)
+	}
+}
+
+func (a *app) volumeSignal() *ui.Signal[float64] {
+	if a.volumeChanges == nil {
+		a.volumeChanges = ui.NewSignal(a.volume)
+	}
+	return a.volumeChanges
+}
+
+func (a *app) artRevision() uint64 {
+	if a.artChanges == nil {
+		a.artChanges = ui.NewSignal(uint64(0))
+	}
+	return a.artChanges.Get()
+}
+
+func (a *app) refreshArt() {
+	if a.artChanges != nil {
+		a.artChanges.Set(a.artChanges.Peek() + 1)
+	}
+}
+
+func (a *app) action(fn func()) func() {
+	return func() {
+		if a.cacheMoving {
+			return
+		}
+		fn()
+		a.refreshView()
+	}
+}
+
+// viewToggle binds a retained dialog or popover to its existing model flag.
+func (a *app) viewToggle(value *bool) *ui.Signal[bool] {
+	open := ui.NewSignal(*value)
+	ui.Watch(func() bool {
+		a.viewRevision()
+		return *value
+	}, func(v, _ bool) {
+		open.Set(v)
+	})
+	ui.Watch(open.Get, func(v, _ bool) {
+		if v != *value {
+			*value = v
+			a.refreshView()
+		}
+	})
+	return open
+}
+
+// post runs fn on the main thread and redraws all windows. Without a
 // window, as in tests, it drops fn.
 func (a *app) post(fn func()) {
 	if a.postFn != nil {
-		a.postFn(fn)
+		a.postFn(func() {
+			fn()
+			a.refreshView()
+		})
 		return
 	}
 	if a.win == nil {
@@ -239,7 +310,42 @@ func (a *app) post(fn func()) {
 	})
 }
 
+// postArt runs fn on the main thread and redraws only windows that render
+// artwork, avoiding desktop/taskbar lyric and settings redraw storms while
+// browsing cover grids.
+func (a *app) postArt(fn func()) {
+	apply := func() {
+		fn()
+		a.refreshArt()
+	}
+	if a.postFn != nil {
+		a.postFn(apply)
+		return
+	}
+	if a.win == nil {
+		return
+	}
+	a.win.Update(func() {
+		apply()
+		invalidateWindow(a.win)
+		if a.notch != nil && a.notch.win != nil {
+			invalidateWindow(a.notch.win)
+		}
+		if d := a.taskbarLyrics; d != nil && d.visible && a.settings.TaskbarLyrics {
+			if d.coverWin != nil {
+				invalidateWindow(d.coverWin)
+			} else if d.win != nil && a.settings.showTaskbarLyricsCover() {
+				invalidateWindow(d.win)
+			}
+		}
+		if d := a.taskbarLyrics; d != nil && d.controls != nil && d.controlsOpen {
+			invalidateWindow(d.controls)
+		}
+	})
+}
+
 func (a *app) redraw() {
+	a.refreshView()
 	if a.win != nil {
 		invalidateWindow(a.win)
 	}
@@ -248,12 +354,15 @@ func (a *app) redraw() {
 	}
 	if a.notch != nil && a.notch.win != nil {
 		invalidateWindow(a.notch.win)
+		a.notch.refreshView()
 	}
 	if d := a.desktopLyrics; d != nil && d.win != nil && a.settings.DesktopLyrics {
 		invalidateWindow(d.win)
+		d.refreshView()
 	}
 	if d := a.taskbarLyrics; d != nil && d.win != nil && d.visible && a.settings.TaskbarLyrics {
 		invalidateWindow(d.win)
+		d.refreshView()
 		if d.coverWin != nil {
 			invalidateWindow(d.coverWin)
 		}
@@ -267,6 +376,7 @@ var invalidateWindow = (*mygo.Window).Invalidate
 
 // Remember following before a hidden window can discard its scroll layout.
 func (a *app) suspendMainWindow() {
+	a.mainHidden = true
 	if !a.lyricBrowse {
 		a.lyricResume = true
 	}
@@ -276,10 +386,12 @@ func (a *app) suspendMainWindow() {
 // presenting the frame cached before minimization. Focus is also a resume
 // signal: Wayland does not consistently report iconified/restored states.
 func (a *app) resumeMainWindow() {
+	a.mainHidden = false
 	if a.win != nil {
 		if !a.lyricBrowse {
 			a.lyricResume = true
 		}
+		a.refreshView()
 		invalidateWindow(a.win)
 	}
 }
@@ -287,6 +399,9 @@ func (a *app) resumeMainWindow() {
 // playerChanged keeps every window in sync, including seeks while paused.
 func (a *app) playerChanged() {
 	a.syncThumbnailBar()
+	if a.notch != nil {
+		a.notch.lyricRevision++
+	}
 	if a.desktopLyrics != nil {
 		a.desktopLyrics.revision++
 	}
@@ -295,7 +410,6 @@ func (a *app) playerChanged() {
 		a.taskbarLyrics.syncCoverWindow()
 	}
 	a.keepSession()
-	a.syncCaptions()
 	a.redraw()
 }
 
@@ -319,12 +433,8 @@ func (a *app) canHideOnClose() bool {
 	return runtime.GOOS == "darwin" || a.tray != nil
 }
 
-// Breeze can clip KDE's window decoration SVGs when GTK uses the theme's
-// fixed background size. Fit the images within MyGo's native buttons,
-// keeping the theme's icons and states as well as GTK's window actions.
-const linuxWindowButtonsCSS = `headerbar.mygo-window-controls button.titlebutton {
-	background-size: contain;
-}`
+// Linux styles the GTK window and returns a callback to refresh its style.
+var styleWindowChrome = func(*mygo.Window) func() { return nil }
 
 // Run runs the app until it quits.
 func Run() error {
@@ -334,31 +444,29 @@ func Run() error {
 	if !mygo.App.RequestSingleInstanceLock() {
 		return nil
 	}
-	// MyGo loads this sheet when GTK starts and reports any parse error.
-	mygo.Theme.SetGTKCSS(linuxWindowButtonsCSS)
 	moveOldData()
 	a := &app{
-		playlists:  map[int64]*qqmusic.Playlist{},
-		loadingPl:  map[int64]bool{},
-		plErr:      map[int64]string{},
-		artists:    map[int64]*artistData{},
-		albums:     map[int64]*albumData{},
-		users:      map[int64]*userData{},
-		podcasts:   map[int64]*podcastData{},
-		podcastTab: &podcastTab{},
-		searches:   map[route]*searchData{},
-		lyricAt:    -1,
-		queueAt:    -1,
-		cacheUsed:  -1,
+		homeLoading: true,
+		playlists:   map[int64]*qqmusic.Playlist{},
+		loadingPl:   map[int64]bool{},
+		plErr:       map[int64]string{},
+		artists:     map[int64]*artistData{},
+		albums:      map[int64]*albumData{},
+		users:       map[int64]*userData{},
+		searches:    map[route]*searchData{},
+		lyricAt:     -1,
+		queueAt:     -1,
+		cacheUsed:   -1,
 	}
 	mygo.App.WhenReady(func() {
 		a.settings = loadSettings()
 		a.startUpdateChecks()
-		a.settings.applyAppearance()
+		a.systemAppearance = watchSystemAppearance(a.systemAppearanceChanged)
+		a.applyAppearance()
 		a.npPane = a.lyricsPaneChosen()
 		// Before the window: on Windows it lays out its content as it is
 		// made, and the view asks the player what plays.
-		a.art = newArtCache(a.post)
+		a.art = newArtCache(a.postArt)
 		a.pl = player.New(a.post)
 		a.pl.SkipAutomatic = a.skipRecommendation
 		a.pl.Quality = func() string { return a.settings.Quality }
@@ -366,7 +474,6 @@ func Run() error {
 		a.pl.PlaybackFade = func() bool { return a.settings.PlaybackFade }
 		a.pl.Cache = newSongCache(a.settings)
 		a.art.disk = a.pl.Cache
-		a.cacheMoving = a.settings.PendingCacheDir != nil
 		a.pl.Changed = a.playerChanged
 		a.volume = a.settings.Volume
 		a.pl.SetVolume(a.volume)
@@ -394,10 +501,11 @@ func Run() error {
 			BackgroundColor:      "light-dark(#fbfdfc, #101211)",
 			Content:              ui.View(a.view),
 		})
+		a.refreshWindowChrome = styleWindowChrome(a.win)
 		if runtime.GOOS == "windows" {
 			a.thumbnailBar.set = a.win.SetThumbBar
 			a.thumbnailBar.dark = taskbarUsesDarkTheme
-			a.thumbnailBar.offTheme = mygo.Theme.OnUpdated(a.syncThumbnailBar)
+			a.thumbnailBar.offTheme = mygo.Theme.OnUpdated(a.syncThumbnailTheme)
 			a.syncThumbnailBar()
 		}
 		if solidSidebar {
@@ -405,11 +513,8 @@ func Run() error {
 			a.win.OnReadyToShow(a.win.Show)
 		}
 		a.setMenu()
-		if a.cacheMoving {
-			a.startCacheMigration()
-		} else {
-			a.boot()
-		}
+		a.boot()
+		a.startPendingCacheMigration()
 		// The notch player is macOS's, over its menu bar: elsewhere it would
 		// hang at the top of the screen as a black box.
 		if runtime.GOOS == "darwin" {
@@ -456,9 +561,7 @@ func Run() error {
 		a.settings.Volume = a.volume
 		a.settings.save()
 		a.saveSession()
-		if write := a.transcriptWrite(); write != nil {
-			write()
-		}
+		qqmusic.FlushLoudnessCache()
 	})
 	// Windows leaves an icon in the notification area after its app until
 	// the pointer passes over it.

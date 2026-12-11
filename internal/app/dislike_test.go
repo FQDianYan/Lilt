@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"lilt/internal/qqmusic"
@@ -59,8 +60,14 @@ func TestDailyBlacklistSyncOnlyAppliesToDailyRecommendationTracks(t *testing.T) 
 	if read.uid != a.profile.UserID || len(reads) != 0 {
 		t.Fatal("daily blacklist should read once for the active account")
 	}
+	tt := ui.NewTester(a.view, 1180, 780)
+	tt.Frame()
+	if _, ok := tt.AccessByRole(ui.RoleButton, daily.Name); !ok {
+		t.Fatal("daily row was missing before the blacklist returned")
+	}
 	read.reply <- blacklistFixtureReply{list: qqmusic.SongBlacklist{IDs: map[int64]struct{}{42: {}}, Complete: true}}
 	wait(t, posted, "daily blacklist result")()
+	tt.Frame()
 	if a.pl.Current().ID != 42 || a.pl.Position() != 12*time.Second || !a.pl.Playing() {
 		t.Fatal("read-only sync should never interrupt current playback")
 	}
@@ -68,19 +75,20 @@ func TestDailyBlacklistSyncOnlyAppliesToDailyRecommendationTracks(t *testing.T) 
 		a.dislikeState(&ordinary) != 0 || a.blocksNewLike(&fm) {
 		t.Fatal("the same song should be skipped only in the daily list")
 	}
-	tt := ui.NewTester(a.view, 1180, 780)
 	if row, ok := tt.AccessByRole(ui.RoleButton, "QQ 音乐屏蔽曲目（已不喜欢）"); !ok || row.Disabled {
 		t.Fatal("the synced match should stay visible and selectable")
 	}
 	// Now Playing shares the layout, but the remote mark is only for daily sources.
 	a.nowPlaying = true
 	a.comments = commentState{track: daily.ID, loaded: true}
+	a.refreshView()
 	tt.Advance(time.Second)
 	tt.Frame()
 	if button, ok := tt.AccessByRole(ui.RoleButton, "已不喜欢"); !ok || !button.Disabled {
 		t.Fatal("daily playback did not show the synced state")
 	}
 	a.pl.Cue([]qqmusic.Track{fm})
+	a.refreshView()
 	tt.Frame()
 	if button, ok := tt.AccessByRole(ui.RoleButton, "不喜欢这首歌"); !ok || button.Disabled {
 		t.Fatal("the same song in FM should not receive the synced state")
@@ -148,15 +156,18 @@ func TestDislikeAppearsOnlyBesideNowPlayingHeart(t *testing.T) {
 	const label = "不喜欢这首歌"
 	for _, page := range []pageKind{pageDaily, pageFM} {
 		a.route = route{page: page}
+		a.refreshView()
 		tt.Frame()
 		if _, ok := tt.AccessByRole(ui.RoleButton, label); ok {
 			t.Fatal("dislike appeared outside expanded Now Playing")
 		}
 	}
 	a.nowPlaying = true
+	a.refreshView()
 	tt.Advance(time.Second)
 	for _, pane := range []int{paneLyrics, paneStage, paneWall} {
 		a.npPane = pane
+		a.refreshView()
 		tt.Frame()
 		tt.Advance(time.Second)
 		tt.Frame()
@@ -188,6 +199,7 @@ func TestDislikeAppearsOnlyBesideNowPlayingHeart(t *testing.T) {
 	for _, tc := range tests {
 		a.profile = tc.profile
 		a.pl.Cue([]qqmusic.Track{tc.track})
+		a.refreshView()
 		tt.Frame()
 		tt.Frame()
 		if _, ok := tt.AccessByRole(ui.RoleButton, label); ok {
@@ -231,16 +243,17 @@ func TestDislikeNowPlayingAdvancesOnlyAfterConfirmation(t *testing.T) {
 	if !ok || !pending.Disabled {
 		t.Fatal("dislike was still enabled while waiting for QQ Music")
 	}
-	tt.Move(10, 10)
+	tt.MoveTo(ui.Point{X: 10, Y: 10})
 	tt.Advance(time.Second)
 	saveTransitionFrame(t, tt, "dislike-pending")
 	a.dislikeCurrent(a.pl.Current())
 	finish <- qqmusic.ErrDislikeUnconfirmed
 	wait(t, post, "the unconfirmed result")()
-	if a.toast != qqmusic.ErrDislikeUnconfirmed.Error() || a.dislikes.songs[42] != 0 || a.pl.Current().ID != 42 || a.pl.Position() != 20*time.Second || a.pl.Loading() {
+	tt.Frame()
+	if a.dislikes.songs[42] != 0 || a.pl.Current().ID != 42 || a.pl.Position() != 20*time.Second || a.pl.Loading() {
 		t.Fatal("unconfirmed feedback did not leave playback alone")
 	}
-	tt.Frame()
+	toastBounds(t, tt, qqmusic.ErrDislikeUnconfirmed.Error())
 	if err := tt.Click("不喜欢这首歌"); err != nil {
 		t.Fatal(err)
 	}
@@ -259,7 +272,7 @@ func TestDislikeNowPlayingAdvancesOnlyAfterConfirmation(t *testing.T) {
 	if !ok || !confirmed.Disabled || confirmed.Focusable {
 		t.Fatal("confirmed feedback should be announced as a disabled button")
 	}
-	tt.ClickAt(confirmed.Bounds.X+confirmed.Bounds.W/2, confirmed.Bounds.Y+confirmed.Bounds.H/2)
+	tt.ClickAt(ui.Point{X: confirmed.Bounds.X + confirmed.Bounds.W/2, Y: confirmed.Bounds.Y + confirmed.Bounds.H/2})
 	tt.Key(0, ui.KeyEnter)
 	tt.Advance(4 * time.Second)
 	if len(calls) != 0 || a.toast != "" || a.pl.Current().ID != 42 {
@@ -325,6 +338,7 @@ func TestDislikedRecommendationStaysVisibleAndCanBeSelected(t *testing.T) {
 	}
 	a.nowPlaying = true
 	a.comments = commentState{track: 42, loaded: true}
+	a.refreshView()
 	tt.Advance(time.Second)
 	tt.Frame()
 	if button, ok := tt.AccessByRole(ui.RoleButton, "已不喜欢"); !ok || !button.Disabled {
@@ -334,8 +348,8 @@ func TestDislikedRecommendationStaysVisibleAndCanBeSelected(t *testing.T) {
 
 	a.pl.Cue(a.daily[1:])
 	a.pl.AttachRadio(fmRadio(qqmusic.FMDefault), func(got func([]qqmusic.Track)) { got(a.daily[:1]) })
-	queue := ui.NewTester(func(c *ui.Context) {
-		ui.Column(c).Fill().Background(radixSage(true, 2)).Children(func() { a.queuePane(c) })
+	queue := ui.NewTester(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(radixSage(true, 2))).Children(a.queuePane)
 	}, 550, 400)
 	queue.Frame()
 	if row, ok := queue.AccessByRole(ui.RoleButton, skippedRow); !ok || row.Disabled {
@@ -356,7 +370,7 @@ func TestDislikedSongDoesNotAcceptNewLike(t *testing.T) {
 	a.dislikes = &songDislikes{a.profile, map[int64]dislikeStatus{42: dislikeConfirmed}}
 	tr := qqmusic.Track{ID: 42, Name: "歌曲"}
 	a.pl.Cue([]qqmusic.Track{tr})
-	tt := ui.NewTester(func(c *ui.Context) { a.likeButton(c, &tr, 20, white) }, 200, 120)
+	tt := ui.NewTester(func() { a.likeButton(&tr, 20, white) }, 200, 120)
 	heart, ok := tt.AccessByRole(ui.RoleButton, "喜欢")
 	if !ok || !heart.Disabled {
 		t.Fatal("the heart should be disabled for an already blocked song, including in ordinary playback")
@@ -366,6 +380,7 @@ func TestDislikedSongDoesNotAcceptNewLike(t *testing.T) {
 		t.Fatal("the like shortcut should direct the listener to the existing blacklist")
 	}
 	a.liked = map[int64]bool{42: true}
+	a.refreshView()
 	tt.Frame()
 	heart, ok = tt.AccessByRole(ui.RoleButton, "取消喜欢")
 	if !ok || heart.Disabled || !a.isLiked(&tr) {
