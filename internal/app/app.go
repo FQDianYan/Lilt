@@ -23,8 +23,6 @@ const (
 	pageArtist
 	pageAlbum
 	pageUser
-	pagePodcast
-	pagePodcasts
 	pagePurchased
 	pageSettings
 	pageSongShelf
@@ -33,7 +31,7 @@ const (
 
 type route struct {
 	page pageKind
-	// id is the playlist, artist, album, user or podcast the page shows.
+	// id is the playlist, artist, album or user the page shows.
 	id int64
 	// query and kind are what a search page searched for.
 	query string
@@ -68,7 +66,9 @@ func (a *app) pageState() *pageScrollState {
 type app struct {
 	viewChanges   *ui.Signal[uint64]
 	artChanges    *ui.Signal[uint64]
+	volumeChanges *ui.Signal[float64]
 	win           *mygo.Window
+	mainHidden    bool
 	notch         *notch
 	desktopLyrics *desktopLyrics
 	taskbarLyrics *taskbarLyrics
@@ -78,7 +78,8 @@ type app struct {
 	pl            *player.Player
 	pal           palette
 
-	refreshWindowButtons func()
+	refreshWindowChrome func()
+	systemAppearance    mygo.ThemeSource
 
 	route   route
 	history []route
@@ -100,11 +101,6 @@ type app struct {
 	likedScroll    likedScrollState
 	toast          string   // a message to show once
 	picked         pickedUp // the song a login picked up, waiting to play
-
-	// The episodes the listener likes, and doesn't, as far as NetEase has
-	// answered, and those asked about: see ui_like.go.
-	likedPrograms, askedPrograms map[int64]bool
-	programLikeGen               map[int64]int
 
 	daily         []qqmusic.Track
 	dailySpin     spinState          // the record on the daily card
@@ -136,14 +132,13 @@ type app struct {
 	artistTab       int // what an artist's page lists: artistHot, artistLatest, artistAlbums or artistEvents
 	albums          map[int64]*albumData
 	users           map[int64]*userData
-	podcasts        map[int64]*podcastData
-	podcastTab      *podcastTab // the podcasts tab's lists
 	purchased       [2]*purchasedData
 	purchasedScroll [2]listScrollState
 	purchasedEpoch  int
 	purchasedWrites [2]purchasedCacheWriter
 	// Each page keeps its place when navigating or while Now Playing covers it.
 	pageStates map[route]*pageScrollState
+	pageLRU    visitedPageLRU
 	navScroll  *ui.ScrollState
 
 	mineCollapsed, savedCollapsed bool
@@ -165,7 +160,7 @@ type app struct {
 	npHeld      bool    // whether the pointer is pulling it
 	npStill     bool    // reduced motion: fade in place
 	npFrom      ui.Rect // the player bar's cover, which it grows out of
-	npPane      int     // paneLyrics, paneQueue, paneStage, paneComments, paneProgram or paneCaptions
+	npPane      int
 	npPaneTop   float32 // how far the cover beside the pane starts below its top
 	lyricScroll *ui.ScrollState
 	lyricAt     int
@@ -208,7 +203,6 @@ type app struct {
 	npCoverState     coverState    // the cover of Now Playing, as it is tilted and flicked
 	wallState        wallState     // the wall of the queue's covers, as it is dragged
 	quiet            quietState    // the quiet parts of the song playing, for its hot comments
-	captions         captionState  // the episode playing's captions, and the model that writes them
 	sig              playerSig
 	quitting         bool
 
@@ -239,9 +233,19 @@ func (a *app) viewRevision() uint64 {
 }
 
 func (a *app) refreshView() {
+	if a.volumeChanges != nil && a.volumeChanges.Peek() != a.volume {
+		a.volumeChanges.Set(a.volume)
+	}
 	if a.viewChanges != nil {
 		a.viewChanges.Set(a.viewChanges.Peek() + 1)
 	}
+}
+
+func (a *app) volumeSignal() *ui.Signal[float64] {
+	if a.volumeChanges == nil {
+		a.volumeChanges = ui.NewSignal(a.volume)
+	}
+	return a.volumeChanges
 }
 
 func (a *app) artRevision() uint64 {
@@ -370,6 +374,7 @@ var invalidateWindow = (*mygo.Window).Invalidate
 
 // Remember following before a hidden window can discard its scroll layout.
 func (a *app) suspendMainWindow() {
+	a.mainHidden = true
 	if !a.lyricBrowse {
 		a.lyricResume = true
 	}
@@ -379,6 +384,7 @@ func (a *app) suspendMainWindow() {
 // presenting the frame cached before minimization. Focus is also a resume
 // signal: Wayland does not consistently report iconified/restored states.
 func (a *app) resumeMainWindow() {
+	a.mainHidden = false
 	if a.win != nil {
 		if !a.lyricBrowse {
 			a.lyricResume = true
@@ -391,6 +397,9 @@ func (a *app) resumeMainWindow() {
 // playerChanged keeps every window in sync, including seeks while paused.
 func (a *app) playerChanged() {
 	a.syncThumbnailBar()
+	if a.notch != nil {
+		a.notch.lyricRevision++
+	}
 	if a.desktopLyrics != nil {
 		a.desktopLyrics.revision++
 	}
@@ -399,7 +408,6 @@ func (a *app) playerChanged() {
 		a.taskbarLyrics.syncCoverWindow()
 	}
 	a.keepSession()
-	a.syncCaptions()
 	a.redraw()
 }
 
@@ -423,8 +431,8 @@ func (a *app) canHideOnClose() bool {
 	return runtime.GOOS == "darwin" || a.tray != nil
 }
 
-// Linux installs the Breeze workaround after GTK starts and returns its refresh callback.
-var styleWindowButtons = func() func() { return nil }
+// Linux styles the GTK window and returns a callback to refresh its style.
+var styleWindowChrome = func(*mygo.Window) func() { return nil }
 
 // Run runs the app until it quits.
 func Run() error {
@@ -443,8 +451,6 @@ func Run() error {
 		artists:     map[int64]*artistData{},
 		albums:      map[int64]*albumData{},
 		users:       map[int64]*userData{},
-		podcasts:    map[int64]*podcastData{},
-		podcastTab:  &podcastTab{},
 		searches:    map[route]*searchData{},
 		lyricAt:     -1,
 		queueAt:     -1,
@@ -453,8 +459,8 @@ func Run() error {
 	mygo.App.WhenReady(func() {
 		a.settings = loadSettings()
 		a.startUpdateChecks()
-		a.settings.applyAppearance()
-		a.refreshWindowButtons = styleWindowButtons()
+		a.systemAppearance = watchSystemAppearance(a.systemAppearanceChanged)
+		a.applyAppearance()
 		a.npPane = a.lyricsPaneChosen()
 		// Before the window: on Windows it lays out its content as it is
 		// made, and the view asks the player what plays.
@@ -492,10 +498,11 @@ func Run() error {
 			BackgroundColor:      "light-dark(#fbfdfc, #101211)",
 			Content:              ui.View(a.view),
 		})
+		a.refreshWindowChrome = styleWindowChrome(a.win)
 		if runtime.GOOS == "windows" {
 			a.thumbnailBar.set = a.win.SetThumbBar
 			a.thumbnailBar.dark = taskbarUsesDarkTheme
-			a.thumbnailBar.offTheme = mygo.Theme.OnUpdated(a.syncThumbnailBar)
+			a.thumbnailBar.offTheme = mygo.Theme.OnUpdated(a.syncThumbnailTheme)
 			a.syncThumbnailBar()
 		}
 		if solidSidebar {
@@ -551,9 +558,7 @@ func Run() error {
 		a.settings.Volume = a.volume
 		a.settings.save()
 		a.saveSession()
-		if write := a.transcriptWrite(); write != nil {
-			write()
-		}
+		qqmusic.FlushLoudnessCache()
 	})
 	// Windows leaves an icon in the notification area after its app until
 	// the pointer passes over it.

@@ -1,6 +1,7 @@
 package app
 
 import (
+	"hash/fnv"
 	"runtime"
 	"time"
 
@@ -12,7 +13,10 @@ import (
 	"lilt/internal/qqmusic"
 )
 
-const sidebarWidth = 232
+const (
+	sidebarWidth  = 232
+	maxNavHistory = 64
+)
 
 func (a *app) view() {
 	c := ui.Current()
@@ -151,15 +155,43 @@ func (a *app) shortcuts() {
 	ui.Shortcut(0, ui.KeyEscape, guard(func() {
 		a.nowPlaying = false
 	}))
-	for i := range 9 {
+	for i, tab := range npTabs {
 		ui.Shortcut(ui.Cmd, ui.Key1+ui.Key(i), guard(func() {
 			if a.nowPlaying && a.pl.Current() != nil {
-				tabs := a.npTabs()
-				if i < len(tabs) {
-					a.choosePane(tabs[i].pane)
-				}
+				a.choosePane(tab.pane)
 			}
 		}))
+	}
+}
+
+func pushNavStack(stack []route, r route) []route {
+	stack = append(stack, r)
+	if len(stack) > maxNavHistory {
+		copy(stack, stack[len(stack)-maxNavHistory:])
+		clear(stack[maxNavHistory:])
+		stack = stack[:maxNavHistory]
+	}
+	return stack
+}
+
+// prunePageStates drops scroll states and shelf snapshots for routes no longer
+// reachable from the active page or Back/Forward history.
+func (a *app) prunePageStates() {
+	if len(a.pageStates) <= 1 {
+		return
+	}
+	keep := make(map[route]struct{}, 1+len(a.history)+len(a.forward))
+	keep[a.route] = struct{}{}
+	for _, r := range a.history {
+		keep[r] = struct{}{}
+	}
+	for _, r := range a.forward {
+		keep[r] = struct{}{}
+	}
+	for r := range a.pageStates {
+		if _, ok := keep[r]; !ok {
+			delete(a.pageStates, r)
+		}
 	}
 }
 
@@ -172,7 +204,7 @@ func (a *app) open(r route) {
 		a.refreshView()
 		return
 	}
-	a.history, a.forward = append(a.history, a.route), nil
+	a.history, a.forward = pushNavStack(a.history, a.route), nil
 	a.show(r)
 }
 
@@ -183,6 +215,7 @@ func (a *app) show(r route) {
 		a.square.tagsOpen = false
 	}
 	a.route = r
+	a.prunePageStates()
 	if r.page == pageSearch {
 		a.query, a.searched = r.query, r
 		if a.searchDraft != nil {
@@ -211,10 +244,6 @@ func (a *app) load(r route) {
 		a.loadAlbum(r.id)
 	case pageUser:
 		a.loadUser(r.id)
-	case pagePodcast:
-		a.loadPodcast(r.id)
-	case pagePodcasts:
-		a.loadPodcastTab()
 	case pagePurchased:
 		a.loadPurchased(r.tab, false)
 	case pageSettings:
@@ -235,8 +264,9 @@ func (a *app) back() {
 	if len(a.history) == 0 {
 		return
 	}
-	a.forward = append(a.forward, a.route)
+	a.forward = pushNavStack(a.forward, a.route)
 	r := a.history[len(a.history)-1]
+	a.history[len(a.history)-1] = route{}
 	a.history = a.history[:len(a.history)-1]
 	a.show(r)
 }
@@ -247,11 +277,62 @@ func (a *app) goForward() {
 	if len(a.forward) == 0 {
 		return
 	}
-	a.history = append(a.history, a.route)
+	a.history = pushNavStack(a.history, a.route)
 	r := a.forward[len(a.forward)-1]
+	a.forward[len(a.forward)-1] = route{}
 	a.forward = a.forward[:len(a.forward)-1]
 	a.nowPlaying = false
 	a.show(r)
+}
+
+type sidebarNavKey struct {
+	page          pageKind
+	id            int64
+	nowPlaying    bool
+	searchedQuery string
+	searchedKind  qqmusic.SearchType
+	mineDigest    uint64
+	savedDigest   uint64
+}
+
+func playlistListDigest(lists []qqmusic.Playlist) uint64 {
+	if len(lists) == 0 {
+		return 0
+	}
+	h := fnv.New64a()
+	var buf [16]byte
+	for i := range lists {
+		pl := &lists[i]
+		id := uint64(pl.ID)
+		spec := uint64(pl.SpecialType)
+		for k := range 8 {
+			buf[k] = byte(id >> (k * 8))
+			buf[8+k] = byte(spec >> (k * 8))
+		}
+		_, _ = h.Write(buf[:])
+		_, _ = h.Write([]byte(pl.Name))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write([]byte(pl.Cover()))
+		_, _ = h.Write([]byte{0})
+	}
+	return h.Sum64()
+}
+
+func (a *app) sidebarNavKey() sidebarNavKey {
+	a.viewRevision()
+	var id int64
+	if a.route.page == pagePlaylist {
+		id = a.route.id
+	}
+	return sidebarNavKey{
+		page:          a.route.page,
+		id:            id,
+		nowPlaying:    a.nowPlaying,
+		searchedQuery: a.searched.query,
+		searchedKind:  a.searched.kind,
+		mineDigest:    playlistListDigest(a.mine),
+		savedDigest:   playlistListDigest(a.saved),
+	}
 }
 
 func (a *app) sidebar() {
@@ -268,7 +349,7 @@ func (a *app) sidebar() {
 		}
 		return s.Padding(pad, 14, 14, 14)
 	}), s.Gap(4)).DragWindow()
-	glide := hoverGlide(side, a.sidebarColors(c).hoverFill, 8, 220*time.Millisecond, 0, 0)
+	glide := hoverGlide(side, a.sidebarColorsPeek(c).hoverFill, 8, 220*time.Millisecond, 0, 0)
 	if a.navScroll == nil {
 		a.navScroll = ui.NewScrollState()
 	}
@@ -278,8 +359,7 @@ func (a *app) sidebar() {
 		nav := ui.ScrollView().Key("nav").TrackScroll(a.navScroll).Style(s.Grow(1), s.Margin(0, -6), s.Padding(0, 6), s.Gap(4))
 		navGlide := glide.within(nav)
 		nav.Children(func() {
-			ui.Dynamic(func() {
-				a.viewRevision()
+			ui.DynamicOn(a.sidebarNavKey, func(sidebarNavKey) {
 				allowHover := true
 				a.navItem(iconHome, "首页", route{page: pageHome}, allowHover, navGlide)
 				a.navItem(iconDaily, "每日推荐", route{page: pageDaily}, allowHover, navGlide)
@@ -343,7 +423,7 @@ func (a *app) styleSidebarItem(b ui.Element, selected, allowHover bool) {
 	p := a.pal
 	bg := s.Transparent
 	if selected {
-		bg = a.sidebarColors(ui.Current()).selectedBg
+		bg = a.sidebarColorsPeek(ui.Current()).selectedBg
 	}
 	// Keep the existing inset without drawing a frame around the selection.
 	b.Checked(selected).Style(s.BorderWidth(1), s.BorderColor(s.Transparent), s.Background(bg))
@@ -376,9 +456,19 @@ type sidebarPalette struct {
 // sidebarColors returns material-aware neutral overlays for solid, Mica and
 // Acrylic sidebars in both light and dark appearances.
 func (a *app) sidebarColors(c *ui.Context) sidebarPalette {
+	return a.sidebarColorsFor(c.Vibrancy().Get())
+}
+
+// sidebarColorsPeek reads sidebar colors without subscribing to Vibrancy; use
+// inside subtrees already rebuilt by sidebarColors.
+func (a *app) sidebarColorsPeek(c *ui.Context) sidebarPalette {
+	return a.sidebarColorsFor(c.Vibrancy().Peek())
+}
+
+func (a *app) sidebarColorsFor(vibrancyActive bool) sidebarPalette {
 	dark := a.pal.dark
 	vibrancy := a.settings.sidebarVibrancy()
-	solid := vibrancy == mygo.VibrancyNone || !c.Vibrancy().Get()
+	solid := vibrancy == mygo.VibrancyNone || !vibrancyActive
 	acrylic := !solid && runtime.GOOS == "windows" && vibrancy == mygo.VibrancyAcrylic
 
 	if !dark {
@@ -575,9 +665,24 @@ func (a *app) pageTop() {
 
 func (a *app) content() {
 	c := ui.Current()
-	ui.Dynamic(func() {
-		a.viewRevision()
-		c.Size().Get()
+	type contentKey struct {
+		rev          uint64
+		size         ui.Size
+		reduceMotion bool
+	}
+	var shown contentKey
+	var haveShown bool
+	ui.DynamicOn(func() contentKey {
+		rev := a.viewRevision()
+		size := c.Size().Get()
+		reduceMotion := c.Preferences().ReduceMotion
+		if open, settled := a.npState(); open && settled && haveShown {
+			return shown
+		}
+		shown = contentKey{rev: rev, size: size, reduceMotion: reduceMotion}
+		haveShown = true
+		return shown
+	}, func(contentKey) {
 		a.renderContent()
 	})
 }
@@ -603,10 +708,6 @@ func (a *app) renderContent() {
 		a.albumPage()
 	case pageUser:
 		a.userPage()
-	case pagePodcast:
-		a.podcastPage()
-	case pagePodcasts:
-		a.podcastsPage()
 	case pagePurchased:
 		a.purchasedPage()
 	case pageSettings:
