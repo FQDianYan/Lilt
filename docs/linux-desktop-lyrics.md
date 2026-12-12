@@ -186,7 +186,7 @@ layer-shell 上游列出的支持环境包括 KDE Plasma Wayland 和 Sway 等 wl
 
 ```bash
 WAYLAND_DEBUG=1 go run ./cmd/desktop-lyrics-probe \
-  -output /tmp/lilt-lyrics-check -duration 21s -check \
+  -output /tmp/lilt-lyrics-check -duration 23s -check \
   2>/tmp/lilt-lyrics-wayland.log
 ```
 
@@ -194,4 +194,5 @@ WAYLAND_DEBUG=1 go run ./cmd/desktop-lyrics-probe \
 
 - `native-report.json`：比较 `locked-moved`、`reopened`、`restored-locked` 中的 `bounds`。在显示器和工作区不变时，`X`、`Width` 和 `Y + Height` 应保持一致。
 - `data/window-state.json`：`desktop-lyrics` 不应再带有 `fullScreen: true`。探针最后会主动将窗口移至工作区底边，因此文件中的最终坐标与中途移动后的坐标可以不同。
-- Wayland 日志：检查 `get_layer_surface`，以及锁定、锁定后重开和解锁时的 `set_input_region`。锁定时应提交空输入区域，解锁后恢复输入。协议日志不能替代实际点击测试。
+- Wayland 日志：从最近一次 `get_layer_surface` 找到歌词的 `wl_surface`。检查 `locked`、`unlocked`、`restored-locked` 以及最后的 `idle-locked`、`idle-unlocked` 阶段。每次切换后，该窗口应在下一次操作前发出 `set_input_region` 和 `commit`，锁定时设置空区域，解锁时传入 `nil` 恢复输入。
+- 人工复查：暂停播放，保持歌词位置不变，右键点击播放栏的「桌面歌词」按钮切换锁定状态。锁定后应能点击下方窗口；解锁后鼠标移入应显示工具栏并能拖动，无需恢复播放。
