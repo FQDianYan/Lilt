@@ -1293,8 +1293,14 @@ func (w *window) SetActiveAppearance(bool)        {}
 func (w *window) IgnoresMouseEvents() bool { return w.ignoreMouse }
 
 func (w *window) SetIgnoreMouseEvents(v bool) {
+	changed := w.ignoreMouse != v
 	w.ignoreMouse = v
 	w.applyInputShape()
+	// GTK can defer a layer surface's new input region until the next
+	// frame. An idle surface may otherwise never commit the change.
+	if changed && w.layer && !w.closed {
+		gtkWidgetQueueDraw(w.win)
+	}
 }
 
 // shapesInput tells that the window has an input shape of MyGo's.
