@@ -52,7 +52,7 @@ func (a *app) releaseInfoButton(notice string) {
 	p := a.pal
 	b := albumIconButton("release-info", iconInfo, p.muted, "发行信息", 0)
 	pinned := ui.NewSignal(false)
-	open := readingPopover(b, nil, readingHoverDelay, false, pinned, func(panel ui.Element) {
+	open := a.readingPopover(b, nil, readingHoverDelay, false, pinned, func(panel ui.Element) {
 		const textSize, leading, gutter, chrome = 13, 1.6, 12, 34
 		font := func() style.Attr {
 			return style.Of(style.Font(c.Theme().Font), style.FontSize(textSize), style.LineHeight(leading))
