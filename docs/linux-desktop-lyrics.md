@@ -1,8 +1,20 @@
 # Linux 桌面歌词：依赖、安装与限制
 
-本文适用于使用 MyGo 1.0 和 GTK 4 的 Lilt。**运行 Lilt 需要 GTK 4.14 或更高版本**。在 KDE Plasma Wayland 等支持 layer-shell 的桌面上，还建议安装 **`gtk4-layer-shell`**，以便拖动歌词并在重新开启时恢复位置和宽度。包名及软件源示例更新于 **2026-12-12**。
+**运行 Lilt 需要 GTK 4.14 或更高版本**。在 KDE Plasma Wayland 等支持 layer-shell 的桌面上，还建议安装 **`gtk4-layer-shell`**，以便拖动歌词并在重新开启时恢复位置和宽度。X11 不使用该库，原生 GNOME Wayland 不提供对应协议。
 
-验证环境：**AlmaLinux 10.3 x86_64、KDE Plasma Wayland、150% 缩放、GTK 4.16.7、gtk4-layer-shell 1.3.0**。人工验证了任务栏避让、右键菜单层级和锁定后的鼠标穿透；原生窗口探针验证了移动、调宽、关闭重开及重启后的布局恢复。
+## 最低系统版本
+
+下表按发行版官方仓库提供的 GTK 版本确定最低门槛（核对日期：2026-12-12）。建议使用仍在维护的版本。缺少 `gtk4-layer-shell` 不影响 Lilt 启动，但在 Wayland 下无法保证歌词的精确定位和层级。
+
+| 发行版 | 最低版本 | 该版本的 GTK | `gtk4-layer-shell` 供应情况 |
+| --- | --- | --- | --- |
+| Fedora | 40 | 4.14.2 | 官方仓库提供；40 已停止维护 |
+| RHEL / Rocky Linux / AlmaLinux | 10.0 | 4.16.7 | 本次在 EL 10 的 AppStream 和 EPEL 中未找到，见下方 COPR 示例 |
+| Debian Stable | 13（Trixie） | 4.18.6 | 官方仓库提供 |
+| Ubuntu LTS | 24.04 LTS | 4.14.2 | 24.04 LTS 官方仓库未提供；26.04 LTS 的 `Universe` 提供 |
+| openSUSE Leap | 16.0 | 4.18.6 | 16.0、16.1 的官方 OSS 仓库均未找到 |
+
+验证环境：**AlmaLinux 10.3 x86_64、KDE Plasma Wayland、150% 缩放、GTK 4.16.7、gtk4-layer-shell 1.3.0**。人工验证了任务栏避让、右键菜单层级、暂停播放时的锁定穿透与解锁交互，以及锁定和未锁定状态下的位置记忆。原生窗口探针还验证了调宽和重启后的布局恢复。
 
 ## 运行依赖
 
@@ -20,101 +32,86 @@
 - **仅需运行时**：运行预编译的 Lilt 不需要安装 Go、C 编译器或 `-dev` / `-devel` 开发包。
 - **无需 WebKitGTK**：当前应用使用原生界面（`mygo.json` 中 `linux.webview` 为 `false`），不要求为桌面歌词另装 WebKitGTK。
 - **无需 `qdbus` 命令**：KDE 面板读取直接通过 GIO / D-Bus 完成，**无需安装 `qdbus` 命令**。
+- **系统托盘**：MyGo 直接通过会话 D-Bus 注册 `org.kde.StatusNotifierItem`，无需安装 GTK 3 的 AppIndicator 库。若没有托盘图标，请检查桌面面板是否启用了兼容的托盘宿主。
 - **范围说明**：本文仅列出与图形界面和桌面歌词相关的依赖，并非音频或其他可选功能的完整依赖清单。
 
 ## 安装依赖
 
-请在终端中根据你当前使用的**发行版、系统版本及 CPU 架构**选择对应的示例执行，不需要把所有示例执行一遍。
+按发行版选择下面一组命令。仅在桌面支持 layer-shell 时，才需要安装可选的歌词定位库。
 
-### RPM 体系：Fedora、RHEL 兼容发行版与 openSUSE
-
-以下发行版虽然均使用 RPM 包格式，但包名、包管理器和软件源互不通用。Fedora / RHEL 兼容发行版请使用下面的 DNF 示例，openSUSE 请使用 Zypper 示例，**切勿互相套用软件源或混装不同发行版的 RPM 包**。
-
-#### Fedora
+### Fedora
 
 ```bash
-sudo dnf install gtk4 gtk4-layer-shell
+sudo dnf install gtk4
+# 可选：Wayland 歌词定位
+sudo dnf install gtk4-layer-shell
 ```
 
-Fedora 官方仓库直接提供 `gtk4-layer-shell`；Enterprise Linux 的包供应与 Fedora 不同，不能直接套用 Fedora 版本的 RPM。[Fedora 软件包页面](https://packages.fedoraproject.org/pkgs/gtk4-layer-shell/gtk4-layer-shell/)
+[Fedora 软件包](https://packages.fedoraproject.org/pkgs/gtk4-layer-shell/gtk4-layer-shell/) · [版本维护周期](https://docs.fedoraproject.org/en-US/releases/eol/)
 
-#### AlmaLinux / Rocky Linux 等 Enterprise Linux 兼容发行版
+### RHEL / Rocky Linux / AlmaLinux
 
-可先查询当前已启用的软件源及可用包：
+EL 10 的 AppStream 提供 GTK 4。先安装 GTK，再查询已启用的软件源：
 
 ```bash
-dnf repolist --enabled
-dnf list --showduplicates gtk4 gtk4-layer-shell
+sudo dnf install gtk4
+dnf list --showduplicates gtk4-layer-shell
 ```
 
-确认 GTK 版本满足 4.14 且仓库提供相应的运行库后，执行：
+如果已找到对应架构的软件包，直接运行 `sudo dnf install gtk4-layer-shell`。
+
+**可选：AlmaLinux 10.3 x86_64 实测示例。** 若仓库缺少该包，可按需启用 [yselkowitz/wlroots-epel](https://download.copr.fedorainfracloud.org/results/yselkowitz/wlroots-epel/epel-10-x86_64/) 第三方 COPR。本次使用的是 `gtk4-layer-shell-1.3.0-2.el10`。
 
 ```bash
-sudo dnf install gtk4 gtk4-layer-shell
-```
-
-RHEL 官方系统启用 EPEL 的方式可能有所不同，请按 [EPEL 官方快速入门](https://docs.fedoraproject.org/en-US/epel/getting-started/) 配置。上面的命令不代表所有 EL 版本的 EPEL 均已收录该包。
-
-**AlmaLinux 10.3 x86_64 实测示例：** 本次验证使用 AppStream 的 `gtk4` 和第三方 COPR 的 `gtk4-layer-shell-1.3.0-2.el10`。如果已启用下面的 COPR，只需执行上面的安装命令。
-
-```bash
-sudo dnf install gtk4 epel-release dnf-plugins-core
+sudo dnf install epel-release dnf-plugins-core
 sudo dnf copr enable yselkowitz/wlroots-epel epel-10-x86_64
 sudo dnf install gtk4-layer-shell
 ```
 
-AlmaLinux 10 已默认启用 CRB；如果系统管理员曾手动关闭它，应先检查自身的软件源配置。[AlmaLinux CRB 说明](https://almalinux.org/blog/2025-09-08-enabling-crb-by-default-for-almalinux10/)
+该 COPR 由社区维护，不属于 EPEL 正式仓库。`epel-10-x86_64` 仅适用于 EL 10 x86_64。RHEL 和 Rocky Linux 的 EPEL、CRB 启用方式请参照 [EPEL 官方指南](https://docs.fedoraproject.org/en-US/epel/getting-started/)。
 
-> **第三方源说明**：`yselkowitz/wlroots-epel` 是社区维护的第三方源，**不是 AlmaLinux 官方源或 EPEL 正式仓库**。是否信任并长期启用该源由用户自行决定；启用后也可能影响该源中其他同名包的安装和更新。`epel-10-x86_64` 仅适用于对应的 EL10 x86_64 构建，不应原样用于 EL9、Fedora 或 ARM64。若该源不可用，应查询匹配当前版本的其他来源，或按上游说明自行编译构建。[已核对的 EL10 构建目录](https://download.copr.fedorainfracloud.org/results/yselkowitz/wlroots-epel/epel-10-x86_64/)、[DNF COPR 插件说明](https://dnf-plugins-core.readthedocs.io/en/latest/copr.html)
+### Debian Stable
 
-#### openSUSE Tumbleweed / Leap
-
-先检查对应版本的软件源是否提供 GTK 4.14+ 及 `libgtk4-layer-shell0`：
-
-```bash
-zypper repos -u
-zypper search -s libgtk-4-1 libgtk4-layer-shell0
-```
-
-存在匹配的软件包时，安装示例为：
-
-```bash
-sudo zypper refresh
-sudo zypper install libgtk-4-1 libgtk4-layer-shell0
-```
-
-Tumbleweed 与 Leap 不同版本的仓库、包版本及支持架构可能不同。请查询[对应系统的包信息](https://software.opensuse.org/package/gtk4-layer-shell)，不要将 Tumbleweed 源加到 Leap 或套用前面的 EL10 COPR 示例。
-
-> **注**：此处的“RPM 体系”仅指**系统依赖的安装方式**。安装 Lilt 本体请使用本项目的 Linux `.tar.gz` 和 `install.sh`；切勿将构建生成的 `.deb` 包直接交给 DNF 或 Zypper 安装。
-
-### Debian / Ubuntu 系
-
-Debian 13、Ubuntu 26.04 的安装示例（Ubuntu 需要启用 `Universe`）：
+Debian 13（Trixie）的官方仓库同时提供 [GTK 4](https://packages.debian.org/trixie/libgtk-4-1) 和 [GTK 4 Layer Shell](https://packages.debian.org/trixie/libgtk4-layer-shell0)。
 
 ```bash
 sudo apt update
-sudo apt install libgtk-4-1 libgtk4-layer-shell0
+sudo apt install libgtk-4-1
+# 可选：Wayland 歌词定位
+sudo apt install libgtk4-layer-shell0
 ```
 
-其他版本先检查候选版本：
+### Ubuntu LTS
+
+[24.04 LTS](https://packages.ubuntu.com/noble/libgtk-4-1) 和 26.04 LTS 均可安装 GTK 4：
 
 ```bash
-apt-cache policy libgtk-4-1 libgtk4-layer-shell0
+sudo apt update
+sudo apt install libgtk-4-1
 ```
 
-Debian 12 默认的 [GTK 4 版本](https://packages.debian.org/bookworm/libgtk-4-1) 低于 4.14。Ubuntu 24.04 的官方包索引未列出 `libgtk4-layer-shell0`；缺少该库时仍可运行满足 GTK 版本要求的 Lilt，但原生 Wayland 下无法保证歌词定位。参见 [Debian 软件包](https://packages.debian.org/trixie/libgtk4-layer-shell0) 和 [Ubuntu 版本列表](https://packages.ubuntu.com/libgtk4-layer-shell0)。
-
-### Arch 系
+**26.04 LTS** 用户启用 `Universe` 后，可再安装 [libgtk4-layer-shell0](https://packages.ubuntu.com/resolute/libgtk4-layer-shell0)。24.04 LTS 的官方仓库没有这个包，请跳过此步。
 
 ```bash
-sudo pacman -Syu gtk4 gtk4-layer-shell
+sudo apt install libgtk4-layer-shell0
 ```
 
-Arch 的包位于官方 `Extra` 仓库；衍生发行版应使用各自的软件源，切勿直接混用其他发行版的仓库。[Arch gtk4-layer-shell 包](https://archlinux.org/packages/extra/x86_64/gtk4-layer-shell/)
+### openSUSE Leap
 
-### 可选：系统托盘
+Leap 16.0 和 16.1 均提供 GTK 4。先安装 GTK，再查询当前软件源是否提供 GTK 4 版 layer-shell：
 
-MyGo 直接通过会话 D-Bus 注册 `org.kde.StatusNotifierItem`，不需要单独安装 GTK 3 的 AppIndicator 库。若没有托盘图标，请检查桌面面板是否启用了兼容的托盘宿主。
+```bash
+sudo zypper refresh
+sudo zypper install libgtk-4-1
+zypper search -s libgtk4-layer-shell0
+```
+
+仅当[对应 Leap 版本的软件源](https://software.opensuse.org/package/gtk4-layer-shell)提供匹配的软件包时，才运行 `sudo zypper install libgtk4-layer-shell0`。注意区分 GTK 3 版的 `libgtk-layer-shell0`。
+
+### 滚动发行版
+
+- **Arch Linux**：`sudo pacman -S gtk4 gtk4-layer-shell`
+- **openSUSE Tumbleweed**：`sudo zypper install libgtk-4-1 libgtk4-layer-shell0`
 
 ## 安装后检查与使用
 
