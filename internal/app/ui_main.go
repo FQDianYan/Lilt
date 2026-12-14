@@ -20,13 +20,7 @@ const (
 
 func (a *app) view() {
 	c := ui.Current()
-	custom := func(t *ui.Theme) *ui.Theme {
-		p := paletteFor(t)
-		t.Accent, t.AccentText = p.accent, p.onAccent
-		t.Selection = p.accent.Alpha(0.3)
-		return t
-	}
-	c.SetThemes(custom(ui.LightTheme()), custom(ui.DarkTheme()))
+	c.SetThemes(applyAppTheme(ui.LightTheme()), applyAppTheme(ui.DarkTheme()))
 	ui.Watch(func() bool { return c.Theme().Dark }, func(_, _ bool) {
 		a.pal = paletteFor(c.Theme())
 		a.refreshView()
@@ -131,18 +125,18 @@ func (a *app) mainView() {
 func (a *app) shortcuts() {
 	c := ui.Current()
 	guard := func(fn func()) func() {
-		return a.action(func() {
+		return func() {
 			if !a.cacheMoving {
 				fn()
 			}
-		})
+		}
 	}
 	ui.Shortcut(0, ui.KeyBack, guard(a.back))
 	ui.Shortcut(0, ui.KeyForward, guard(a.goForward))
 	ui.Shortcut(ui.Cmd, ui.KeyBracketLeft, guard(a.back))
 	ui.Shortcut(ui.Cmd, ui.KeyBracketRight, guard(a.goForward))
 	ui.Shortcut(ui.Cmd, ui.KeyF, guard(func() {
-		a.nowPlaying = false
+		a.setNowPlaying(false)
 		// The sidebar becomes focusable after the Now Playing bindings update.
 		c.Post(func() { a.searchBox.Focus() })
 	}))
@@ -153,7 +147,7 @@ func (a *app) shortcuts() {
 		}
 	})
 	ui.Shortcut(0, ui.KeyEscape, guard(func() {
-		a.nowPlaying = false
+		a.setNowPlaying(false)
 	}))
 	for i, tab := range npTabs {
 		ui.Shortcut(ui.Cmd, ui.Key1+ui.Key(i), guard(func() {
@@ -257,8 +251,7 @@ func (a *app) load(r route) {
 // closes Now Playing, which covers the pages.
 func (a *app) back() {
 	if a.nowPlaying {
-		a.nowPlaying = false
-		a.refreshView()
+		a.setNowPlaying(false)
 		return
 	}
 	if len(a.history) == 0 {
@@ -288,7 +281,6 @@ func (a *app) goForward() {
 type sidebarNavKey struct {
 	page          pageKind
 	id            int64
-	nowPlaying    bool
 	searchedQuery string
 	searchedKind  qqmusic.SearchType
 	mineDigest    uint64
@@ -327,7 +319,6 @@ func (a *app) sidebarNavKey() sidebarNavKey {
 	return sidebarNavKey{
 		page:          a.route.page,
 		id:            id,
-		nowPlaying:    a.nowPlaying,
 		searchedQuery: a.searched.query,
 		searchedKind:  a.searched.kind,
 		mineDigest:    playlistListDigest(a.mine),
@@ -356,7 +347,7 @@ func (a *app) sidebar() {
 	side.Children(func() {
 		a.searchField()
 
-		nav := ui.ScrollView().Key("nav").TrackScroll(a.navScroll).Style(s.Grow(1), s.Margin(0, -6), s.Padding(0, 6), s.Gap(4))
+		nav := ui.ScrollView().Key("nav").TrackScroll(a.navScroll).ScrollbarStyle(compactScrollbarStyle()).Style(s.Grow(1), s.Margin(0, -6), s.Padding(0, 6), s.Gap(4))
 		navGlide := glide.within(nav)
 		nav.Children(func() {
 			ui.DynamicOn(a.sidebarNavKey, func(sidebarNavKey) {
@@ -374,12 +365,14 @@ func (a *app) sidebar() {
 			})
 		})
 
-		a.sidebarUpdateButton()
-		ui.DynamicOn(func() bool {
-			a.viewRevision()
-			return a.route.page == pageSettings && !a.nowPlaying
-		}, func(_ bool) {
-			a.navItem(iconSettings, "设置", route{page: pageSettings}, true, glide)
+		ui.Box().Key("sidebar-settings-row").Style(s.Width(s.Fill), s.Height(34)).Children(func() {
+			ui.DynamicOn(func() bool {
+				a.viewRevision()
+				return a.route.page == pageSettings
+			}, func(_ bool) {
+				a.navItem(iconSettings, "设置", route{page: pageSettings}, true, glide).Style(s.Width(s.Fill))
+			})
+			a.sidebarUpdateButton()
 		})
 		type accountView struct {
 			profile *qqmusic.Profile
@@ -395,18 +388,16 @@ func (a *app) sidebar() {
 	})
 }
 
-func (a *app) navItem(icon *ui.SVG, label string, r route, allowHover bool, glide *hoverGlideTarget) {
+func (a *app) navItem(icon *ui.SVG, label string, r route, allowHover bool, glide *hoverGlideTarget) ui.Element {
 	p := a.pal
-	selected := a.route.page == r.page && !a.nowPlaying
+	routeSelected := a.route.page == r.page
+	selected := func() bool { return routeSelected && !a.npOpenFlag() }
 	b := ui.ButtonBase().Key(label).Style(s.Height(34), s.Padding(0, 9, 0, 9), s.Gap(10), s.Radius(8), s.Align(s.Center), s.Justify(s.Start)).FocusRing(false).Label(label)
-	glide.bind(b, func() bool { return selected }, func() bool { return allowHover })
+	glide.bind(b, selected, func() bool { return allowHover })
 	a.styleSidebarItem(b, selected, allowHover)
 	b.Children(func() {
-		glyph := ui.Icon(icon).Style(s.Width(17), s.Height(17))
-		if selected {
-			glyph.Style(s.TextColor(p.accent))
-		}
-		ui.Text(label).Style(s.FontSize(13.5), s.FontWeight(500))
+		ui.Icon(icon).Style(s.Width(17), s.Height(17), s.When(selected, s.TextColor(p.accent)))
+		ui.Text(label).Style(s.FontSize(13.5), s.FontWeight(500), s.SingleLine(true))
 	})
 	b.OnClick(a.action(func() {
 		if r.page == pageSettings {
@@ -415,31 +406,31 @@ func (a *app) navItem(icon *ui.SVG, label string, r route, allowHover bool, glid
 			a.open(r)
 		}
 	}))
+	return b
 }
 
 // styleSidebarItem gives navigation and playlists the same selection cue,
 // distinct from hover across solid, Mica and Acrylic surfaces.
-func (a *app) styleSidebarItem(b ui.Element, selected, allowHover bool) {
+func (a *app) styleSidebarItem(b ui.Element, selected func() bool, allowHover bool) {
 	p := a.pal
-	bg := s.Transparent
-	if selected {
-		bg = a.sidebarColorsPeek(ui.Current()).selectedBg
-	}
+	selectedStyle := s.Of(s.Background(a.sidebarColorsPeek(ui.Current()).selectedBg), s.TextColor(p.text))
+	restingStyle := s.Of(s.Background(s.Transparent), sidebarForeground(p, p.muted.Mix(p.text, 0.22), allowHover))
 	// Keep the existing inset without drawing a frame around the selection.
-	b.Checked(selected).Style(s.BorderWidth(1), s.BorderColor(s.Transparent), s.Background(bg))
-	if selected {
-		b.Style(s.TextColor(p.text))
-		return
-	}
-	sidebarForeground(b, p, p.muted.Mix(p.text, 0.22), allowHover)
+	b.Checked(selected).Style(s.BorderWidth(1), s.BorderColor(s.Transparent), s.Dynamic(func() s.Attr {
+		if selected() {
+			return selectedStyle
+		}
+		return restingStyle
+	}))
 }
 
-func sidebarForeground(b ui.Element, p palette, resting s.Color, allowHover bool) {
-	b.Style(s.TextColor(resting), s.FocusVisible(s.TextColor(p.text)),
+func sidebarForeground(p palette, resting s.Color, allowHover bool) s.Attr {
+	attrs := s.Of(s.TextColor(resting), s.FocusVisible(s.TextColor(p.text)),
 		ui.Animate(&ui.Transition{Colors: true, Animation: ui.Animation{Duration: 120 * time.Millisecond}}))
 	if allowHover {
-		b.Style(s.Hover(s.TextColor(p.text)))
+		attrs = s.Of(attrs, s.Hover(s.TextColor(p.text)))
 	}
+	return attrs
 }
 
 type sidebarPalette struct {
@@ -672,11 +663,19 @@ func (a *app) content() {
 	}
 	var shown contentKey
 	var haveShown bool
+	np := a.npReadState()
+	pulled := ui.NewMemo(func() bool {
+		return np.shift.Get() != 0
+	})
+	settled := ui.NewMemo(func() bool {
+		return np.progress.Get() >= 1 && np.shift.Get() == 0 && !np.held.Get()
+	})
 	ui.DynamicOn(func() contentKey {
 		rev := a.viewRevision()
 		size := c.Size().Get()
 		reduceMotion := c.Preferences().ReduceMotion
-		if open, settled := a.npState(); open && settled && haveShown {
+		if a.npOpenTarget() && !pulled.Get() && haveShown &&
+			(size == shown.size && reduceMotion == shown.reduceMotion || settled.Get()) {
 			return shown
 		}
 		shown = contentKey{rev: rev, size: size, reduceMotion: reduceMotion}
