@@ -82,6 +82,7 @@ func (a *app) loadMineWithRefresh(uid int64, force bool) {
 				a.post(func() {
 					if a.profile != nil && a.profile.UserID == uid && a.mine == nil && a.saved == nil {
 						a.mine, a.saved = made, saved
+						a.refreshMineSearch()
 					}
 				})
 				if !force && !at.IsZero() && time.Since(at) < 10*time.Minute {
@@ -96,6 +97,7 @@ func (a *app) loadMineWithRefresh(uid int64, force bool) {
 		a.post(func() {
 			if err == nil && a.profile != nil && a.profile.UserID == uid {
 				a.mine, a.saved = made, saved
+				a.refreshMineSearch()
 			}
 		})
 	}()
@@ -216,14 +218,15 @@ func (a *app) deleteChosen() {
 	*lists = slices.Delete(slices.Clone(*lists), i, i+1)
 	// Leave no way back to its page, and leave it for the page before.
 	gone := func(r route) bool { return r.page == pagePlaylist && r.id == id }
-	a.history = slices.DeleteFunc(a.history, gone)
-	a.forward = slices.DeleteFunc(a.forward, gone)
-	if gone(a.route) {
-		r := route{page: pageHome}
-		if n := len(a.history); n > 0 {
-			r, a.history = a.history[n-1], a.history[:n-1]
+	if gone(a.root()) {
+		a.switchRoot(route{page: pageHome})
+	} else {
+		a.history = slices.DeleteFunc(a.history, gone)
+		if gone(a.route) {
+			a.popPage()
+		} else {
+			a.prunePageStates()
 		}
-		a.show(r)
 	}
 	go func() {
 		err := remove(id)
@@ -355,7 +358,7 @@ func (a *app) playlistNameDialog() {
 	ui.DialogBase(open, func(backdrop, panel ui.Element) {
 		p := a.pal
 		backdrop.Style(s.Background(radixInk.Alpha(0.35)))
-		stylePlaylistDialog(panel.Key("playlist-name"), p, 16)
+		styleDialogPanel(panel.Key("playlist-name"), p, 16)
 		title, action := "新建歌单", "创建"
 		if d.rename != 0 {
 			title, action = "重命名歌单", "保存"
@@ -385,7 +388,7 @@ func (a *app) deletePlaylistDialog() {
 	ui.DialogBase(open, func(backdrop, panel ui.Element) {
 		p := a.pal
 		backdrop.Style(s.Background(radixInk.Alpha(0.35)))
-		stylePlaylistDialog(panel.Key("playlist-delete"), p, 8)
+		styleDialogPanel(panel.Key("playlist-delete"), p, 8)
 		title, action := "删除歌单", "删除"
 		message := "确定删除歌单“" + d.name + "”吗？删除后无法恢复。"
 		if d.saved {
@@ -401,7 +404,7 @@ func (a *app) deletePlaylistDialog() {
 	})
 }
 
-func stylePlaylistDialog(panel ui.Element, p palette, gap float32) {
+func styleDialogPanel(panel ui.Element, p palette, gap float32) {
 	panel.Style(s.Width(360), s.Padding(24), s.Radius(18), s.Gap(gap), s.Background(p.bg),
 		s.BorderWidth(1), s.BorderColor(p.hairline), s.Shadow(s.BoxShadow{Y: 24, Blur: 60, Spread: -12, Color: radixInk.Alpha(0.4)}),
 		s.Enter(s.Scale(0.94)), s.Exit(s.Scale(0.96)),

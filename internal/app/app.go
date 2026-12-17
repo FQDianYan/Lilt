@@ -3,14 +3,19 @@ package app
 import (
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo"
+	_ "github.com/egoist/mygo/locales/zh-Hans"
 	"github.com/egoist/mygo/ui"
 
 	"lilt/internal/player"
 	"lilt/internal/qqmusic"
 )
+
+const appLanguage = "zh-Hans"
 
 type pageKind int
 
@@ -28,6 +33,7 @@ const (
 	pageSettings
 	pageSongShelf
 	pageSquare
+	pageLibrary
 )
 
 type route struct {
@@ -65,12 +71,16 @@ func (a *app) pageState() *pageScrollState {
 // on the main thread: by the views, and by goroutines through post.
 // sessionWrites owns the synchronized state of its persistence worker.
 type app struct {
+	mobile          bool
+	songSheet       *ui.Signal[*qqmusic.Track]
 	viewChanges     *ui.Signal[uint64]
 	artChanges      *ui.Signal[uint64]
 	commentsChanges *ui.Signal[uint64]
 	volumeChanges   *ui.Signal[float64]
 	win             *mygo.Window
 	mainHidden      bool
+	hiddenTrimTimer *time.Timer
+	lastHiddenTrim  atomic.Int64
 	notch           *notch
 	desktopLyrics   *desktopLyrics
 	taskbarLyrics   *taskbarLyrics
@@ -84,8 +94,7 @@ type app struct {
 	systemAppearance    mygo.ThemeSource
 
 	route   route
-	history []route
-	forward []route // the pages gone back from, the last first to go to
+	history []route // sidebar root first, immediate parent last
 
 	profile        *qqmusic.Profile
 	mine, saved    []qqmusic.Playlist // the listener's playlists: made, and saved
@@ -93,6 +102,7 @@ type app struct {
 	songShelves    *songShelfData
 	shelfPagers    map[*qqmusic.SongShelf]*songShelfPager
 	login          loginState
+	signOutOpen    bool
 	accountRestore accountRestoreState
 	accountOpen    *ui.Signal[bool] // the dropdown of the account row shows
 	naming         nameDialog       // the name of a playlist asked for
@@ -126,7 +136,7 @@ type app struct {
 	refreshingPl    map[int64]bool
 	plGen           map[int64]int
 	plEpoch         int
-	playAfterPl     map[int64]bool
+	playAfterPl     map[int64]func() bool
 	loadingPl       map[int64]bool
 	plErr           map[int64]string
 	postFn          func(func()) // test hook for main-thread callbacks without a window
@@ -145,13 +155,17 @@ type app struct {
 
 	mineCollapsed, savedCollapsed bool
 
-	query         string
-	searchBox     ui.Element
-	searchDraft   *ui.Signal[string]
-	historyScroll *ui.ScrollState
-	searches      map[route]*searchData // the results of each search, by its page
-	searched      route                 // the search last shown, which the sidebar goes back to
-	suggestions   suggestState          // what the search field's query may be after
+	query       string
+	searchBox   ui.Element
+	searchInput *ui.TextInputElement
+	searchFocus ui.Element
+	searchDraft *ui.Signal[string]
+	searches    map[route]*searchData // the results of each search, by its page
+	searched    route                 // the search last shown, which the sidebar goes back to
+	suggestions suggestState          // what the search field's query may be after
+	hotSearches hotSearchState        // PC hot search keywords shown on the empty search page
+	mineLoads   map[int64]*minePlaylistLoad
+	mineSlots   chan struct{}
 
 	nowPlaying  bool
 	npView      *nowPlayingState
@@ -431,6 +445,23 @@ func (a *app) suspendMainWindow() {
 	if !a.lyricBrowse {
 		a.lyricResume = true
 	}
+	a.backdropCache.release()
+	a.dailyBackdrop.release()
+	if a.win == nil {
+		return
+	}
+	if a.hiddenTrimTimer != nil {
+		a.hiddenTrimTimer.Stop()
+	}
+	a.hiddenTrimTimer = time.AfterFunc(time.Second, func() {
+		const minInterval = int64(30 * time.Second)
+		now := time.Now().UnixNano()
+		last := a.lastHiddenTrim.Load()
+		if now-last < minInterval || !a.lastHiddenTrim.CompareAndSwap(last, now) {
+			return
+		}
+		debug.FreeOSMemory()
+	})
 }
 
 // resumeMainWindow rebuilds playback UI from the audio clock instead of
@@ -438,6 +469,10 @@ func (a *app) suspendMainWindow() {
 // signal: Wayland does not consistently report iconified/restored states.
 func (a *app) resumeMainWindow() {
 	a.mainHidden = false
+	if a.hiddenTrimTimer != nil {
+		a.hiddenTrimTimer.Stop()
+		a.hiddenTrimTimer = nil
+	}
 	if a.win != nil {
 		if !a.lyricBrowse {
 			a.lyricResume = true
@@ -489,17 +524,22 @@ var styleWindowChrome = func(*mygo.Window) func() { return nil }
 
 // Run runs the app until it quits.
 func Run() error {
+	const mobile = runtime.GOOS == "android" || runtime.GOOS == "ios"
 	// Starting the app again, as from its shortcut while it plays from the
 	// tray, hands the launch over to the instance already running, which
 	// opens its window again, instead of running a second app beside it.
-	if !mygo.App.RequestSingleInstanceLock() {
+	if !mobile && !mygo.App.RequestSingleInstanceLock() {
 		return nil
 	}
-	moveOldData()
-	if dir, err := mygo.App.Path(mygo.PathUserData); err == nil {
-		migrateWindowStates(filepath.Join(dir, "window-state.json"))
+	mygo.App.SetLanguages(appLanguage)
+	if !mobile {
+		moveOldData()
+		if dir, err := mygo.App.Path(mygo.PathUserData); err == nil {
+			migrateWindowStates(filepath.Join(dir, "window-state.json"))
+		}
 	}
 	a := &app{
+		mobile:      mobile,
 		homeLoading: true,
 		playlists:   map[int64]*qqmusic.Playlist{},
 		loadingPl:   map[int64]bool{},
@@ -514,8 +554,13 @@ func Run() error {
 	}
 	mygo.App.WhenReady(func() {
 		a.settings = loadSettings()
-		a.startUpdateChecks()
-		a.systemAppearance = watchSystemAppearance(a.systemAppearanceChanged)
+		if mobile && a.settings.ProgressEffect == "" && !a.settings.Smoke {
+			a.settings.setProgressEffect(progressSquiggly)
+		}
+		if !mobile {
+			a.startUpdateChecks()
+			a.systemAppearance = watchSystemAppearance(a.systemAppearanceChanged)
+		}
 		a.applyAppearance()
 		a.npPane = a.lyricsPaneChosen()
 		// Before the window: on Windows it lays out its content as it is
@@ -530,6 +575,24 @@ func Run() error {
 		a.pl.Changed = a.playerChanged
 		a.volume = a.settings.Volume
 		a.pl.SetVolume(a.volume)
+		if mobile {
+			a.win = mygo.NewWindow(mygo.WindowOptions{
+				Title:           mygo.App.Name(),
+				BackgroundColor: "light-dark(#fbfdfc, #101211)",
+				Content:         ui.View(a.view),
+			})
+			a.boot()
+			// Mobile hosts can reclaim a background process without a quit event.
+			mygo.Power.OnSuspend(func() {
+				a.suspendMainWindow()
+				a.saveSession()
+			})
+			mygo.Power.OnResume(func() {
+				a.resumeMainWindow()
+				a.freshenHome()
+			})
+			return
+		}
 		vibrancy := a.settings.sidebarVibrancy()
 		solidSidebar := runtime.GOOS == "windows" && vibrancy == mygo.VibrancyNone
 		if solidSidebar {
@@ -601,6 +664,10 @@ func Run() error {
 	})
 	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) {
 		a.quitting = true
+		if a.hiddenTrimTimer != nil {
+			a.hiddenTrimTimer.Stop()
+			a.hiddenTrimTimer = nil
+		}
 		if a.thumbnailBar.offTheme != nil {
 			a.thumbnailBar.offTheme()
 			a.thumbnailBar.offTheme = nil
@@ -629,7 +696,9 @@ func Run() error {
 	mygo.App.OnWindowAllClosed(func() {})
 	// The Dock icon's click, and the launch another instance handed over
 	// above, as the shortcut's while the window hides in the tray.
-	mygo.App.OnActivate(func(bool) { a.showMain() })
-	mygo.App.OnSecondInstance(func([]string, string) { a.showMain() })
+	if !mobile {
+		mygo.App.OnActivate(func(bool) { a.showMain() })
+		mygo.App.OnSecondInstance(func([]string, string) { a.showMain() })
+	}
 	return mygo.App.Run()
 }

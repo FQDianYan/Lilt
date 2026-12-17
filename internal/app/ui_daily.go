@@ -47,7 +47,7 @@ func (a *app) dailyArt(now time.Time, size float32) {
 func (a *app) dailyCard(now time.Time, allowHover func() bool) {
 	c := ui.Current()
 	songs := a.daily
-	if len(songs) == 0 {
+	if a.profile == nil || len(songs) == 0 {
 		return
 	}
 	// The catalog mounts a new layout when the window size changes.
@@ -56,6 +56,7 @@ func (a *app) dailyCard(now time.Time, allowHover func() bool) {
 	still := func() bool { return c.Preferences().ReduceMotion }
 
 	card := ui.ButtonBase().Key("daily").Style(style.Height(dailyHeight), style.Radius(dailyRadius), style.TextColor(white)).FocusRing(false).Label("每日推荐")
+	ui.OnCleanup(a.dailyBackdrop.release)
 	pointer := ui.NewSignal(false)
 	card.OnHover(pointer.Set)
 	hover := ui.NewMemo(func() bool { return pointer.Get() && allowHover() })
@@ -152,11 +153,6 @@ func (a *app) dailyCard(now time.Time, allowHover func() bool) {
 				ui.Spans(dailyArtistSpans(songs)).Style(style.FontSize(13), style.TextColor(white.Alpha(0.82)), style.MaxLines(1))
 				ui.Row().Style(style.Gap(10), style.Margin(12, 0, 0, 0)).Children(func() {
 					a.dailyPlayButton(songs, ours, playing)
-					if a.profile == nil {
-						pillButton(iconUser, "登录", white.Alpha(0.16), white).OnClick(a.action(func() {
-							a.openLogin()
-						}))
-					}
 				})
 			})
 			if showPicks {
@@ -317,6 +313,13 @@ type dailyBackdropCache struct {
 	at     time.Time
 	sheen  dailySheenState
 	day    dailyDayLayout
+}
+
+// release drops the cached shader canvas when the daily card unmounts or the
+// window is hidden, so its GPU render target does not linger off-screen.
+func (bd *dailyBackdropCache) release() {
+	bd.canvas = nil
+	bd.key.art = nil
 }
 
 type dailyDayLayout struct {
@@ -772,15 +775,44 @@ func (a *app) dailyBlurb() string {
 	return "根据你的音乐口味生成"
 }
 
+// Keep the date with the songs while an overnight refresh is pending or offline.
+func (a *app) dailyCardDate(now time.Time) time.Time {
+	if len(a.daily) > 0 && !a.homeCache.dailyAt.IsZero() {
+		return a.homeCache.dailyAt.In(beijing)
+	}
+	return now.In(beijing)
+}
+
+// A page left open across midnight receives no navigation or focus event.
+func (a *app) watchDailyRollover() {
+	c := ui.Current()
+	var cancel func()
+	var schedule func()
+	schedule = func() {
+		now := c.Now()
+		cancel = c.After(beijingMidnight(now).AddDate(0, 0, 1).Sub(now), func() {
+			schedule()
+			a.freshenHome()
+		})
+	}
+	schedule()
+	ui.OnCleanup(func() { cancel() })
+}
+
 func (a *app) dailyPage() {
+	a.watchDailyRollover()
 	c := ui.Current()
 	loading := len(a.daily) == 0
 	if loading && !a.homeLoading {
 		a.centered("暂时没有推荐", a.loadHome)
 		return
 	}
-	now := c.Now()
+	now := a.dailyCardDate(c.Now())
 	songs := a.daily
+	if a.mobile {
+		a.trackRows(songs, true, func() { a.phoneCollection("每日推荐", "每日歌曲推荐", "", songs) })
+		return
+	}
 	s := a.pageShimmer()
 	header := func() {
 		p := a.pal

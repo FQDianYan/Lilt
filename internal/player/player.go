@@ -54,6 +54,7 @@ type Player struct {
 	volume  float64
 
 	queueVersion     uint64
+	queueSession     uint64 // changes only when replacing the queue, invalidating pending undos
 	sessionSnapVer   uint64
 	sessionSnapQueue []qqmusic.Track
 	sessionSnapOrder []int
@@ -75,7 +76,8 @@ type Player struct {
 	loading     bool
 	playing     bool // what the listener wants: false while paused
 	err         string
-	gen         int // counts loads, to drop the results of stale ones
+	gen         int    // counts loads, to drop the results of stale ones
+	playRequest uint64 // pending queue selection, independent of the current stream
 	trackCtx    context.Context
 	cancelTrack context.CancelFunc
 
@@ -144,6 +146,7 @@ func (p *Player) SuspendForCacheMove() (wait func(context.Context), resume func(
 		return noopWait, noopResume
 	}
 	sess, hasSession := p.Session()
+	p.playRequest++
 	wasPlaying := p.playing
 	p.cancelTrackTasks()
 	p.loading = false
@@ -177,6 +180,7 @@ func (p *Player) SuspendForCacheMove() (wait func(context.Context), resume func(
 		return wait, noopResume
 	}
 	return wait, func() {
+		p.queueSession++
 		p.queue, p.order = slices.Clone(sess.Queue), slices.Clone(sess.Order)
 		p.markQueueChanged()
 		if p.radioIDs != nil {
@@ -245,7 +249,16 @@ func (p *Player) ended() {
 		p.sync()
 		return
 	}
-	p.Next()
+	// Natural progression leaves a pending album or playlist selection intact.
+	p.advance()
+}
+
+// BeginQueueRequest lets an asynchronous selection check that it is still
+// wanted on the main thread without interrupting the current stream.
+func (p *Player) BeginQueueRequest() func() bool {
+	p.playRequest++
+	request := p.playRequest
+	return func() bool { return request == p.playRequest }
 }
 
 // PlayQueue replaces the queue with tracks and plays the one at start.
@@ -253,8 +266,10 @@ func (p *Player) PlayQueue(tracks []qqmusic.Track, start int) {
 	if len(tracks) == 0 {
 		return
 	}
+	p.playRequest++
 	p.endRadio()
 	start = min(max(start, 0), len(tracks)-1)
+	p.queueSession++
 	p.queue = append([]qqmusic.Track(nil), tracks...)
 	p.order = make([]int, len(p.queue))
 	for i := range p.order {
@@ -273,6 +288,18 @@ func (p *Player) PlayQueue(tracks []qqmusic.Track, start int) {
 // PlayNext inserts t after the current track in play order without changing
 // playback. With nothing playing, it queues t for when playback starts.
 func (p *Player) PlayNext(t qqmusic.Track) {
+	p.insertNext(t)
+	p.sync()
+}
+
+// PlayNow starts a track without replacing the current queue or radio.
+func (p *Player) PlayNow(t qqmusic.Track) {
+	p.playRequest++
+	p.insertNext(t)
+	p.load(p.at + 1)
+}
+
+func (p *Player) insertNext(t qqmusic.Track) {
 	i := len(p.queue)
 	p.queue = append(p.queue, t)
 	if p.radioIDs != nil {
@@ -282,7 +309,6 @@ func (p *Player) PlayNext(t qqmusic.Track) {
 	// of the old order intact until the next build.
 	p.order = slices.Insert(slices.Clone(p.order), p.at+1, i)
 	p.markQueueChanged()
-	p.sync()
 }
 
 // Remove deletes the queue's track i without mutating previously returned
@@ -300,6 +326,9 @@ func (p *Player) Remove(i int) {
 	}
 	if pos < 0 {
 		return
+	}
+	if pos == p.at || len(p.queue) == 1 {
+		p.playRequest++
 	}
 	if p.radioIDs != nil {
 		id := p.queue[i].ID
@@ -322,6 +351,7 @@ func (p *Player) Remove(i int) {
 	p.queue, p.order = newQueue, newOrder
 	p.markQueueChanged()
 	if len(p.queue) == 0 {
+		p.queueSession++
 		p.stop()
 		p.gen++
 		p.endRadio()
@@ -375,7 +405,9 @@ func (p *Player) RadioFrom(name string, tracks []qqmusic.Track, feed func(got fu
 	if p.track == nil {
 		return
 	}
+	p.playRequest++
 	p.endRadio()
+	p.queueSession++
 	p.queue, p.order, p.at = []qqmusic.Track{*p.track}, []int{0}, 0
 	p.markQueueChanged()
 	p.indexRadioQueue()
@@ -401,6 +433,7 @@ func (p *Player) EndRadio() {
 	}
 	awaiting := p.awaiting
 	p.endRadio()
+	p.queueSession++
 	if p.at >= 0 && p.at+1 < len(p.order) {
 		kept := make([]qqmusic.Track, p.at+1)
 		for i, k := range p.order[:p.at+1] {
@@ -588,6 +621,11 @@ func (p *Player) Next() {
 	if len(p.order) == 0 {
 		return
 	}
+	p.playRequest++
+	p.advance()
+}
+
+func (p *Player) advance() {
 	at := p.at + 1
 	if at >= len(p.order) {
 		if p.feed != nil {
@@ -607,6 +645,7 @@ func (p *Player) Prev() {
 	if len(p.order) == 0 {
 		return
 	}
+	p.playRequest++
 	at := p.at - 1
 	if at < 0 {
 		at = len(p.order) - 1
@@ -618,6 +657,7 @@ func (p *Player) Prev() {
 func (p *Player) Jump(i int) {
 	for k, v := range p.order {
 		if v == i {
+			p.playRequest++
 			p.load(k)
 			return
 		}
@@ -626,6 +666,7 @@ func (p *Player) Jump(i int) {
 
 // TogglePlay pauses, fading out, or plays, fading in.
 func (p *Player) TogglePlay() {
+	p.playRequest++
 	if p.out == nil {
 		switch {
 		case p.loading:
@@ -1154,6 +1195,7 @@ func (p *Player) Restore(s Session) {
 		}
 		seen[i] = true
 	}
+	p.queueSession++
 	p.queue, p.order = s.Queue, s.Order
 	p.markQueueChanged()
 	if p.radioIDs != nil {
