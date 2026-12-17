@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"lilt/internal/qqmusic"
@@ -51,7 +52,7 @@ func TestDescriptionHover(t *testing.T) {
 			anchor := descriptionBox(t, tt, "简介")
 			song := descriptionBox(t, tt, "春日影")
 			x, y := anchor.X+20, anchor.Y+anchor.H/2
-			tt.Move(x, y)
+			tt.MoveTo(ui.Point{X: x, Y: y})
 			tt.Advance(300 * time.Millisecond)
 			if descriptionCardShown(tt) {
 				t.Fatal("card opened while the pointer was only passing over the preview")
@@ -66,14 +67,14 @@ func TestDescriptionHover(t *testing.T) {
 			}
 			scroll := descriptionBox(t, tt, "简介内容")
 			// Cross the gap in two pointer events, as a real pointer does.
-			tt.Move(x, anchor.Y+anchor.H+4)
+			tt.MoveTo(ui.Point{X: x, Y: anchor.Y + anchor.H + 4})
 			tt.Advance(60 * time.Millisecond)
-			tt.Move(scroll.X+scroll.W/2, scroll.Y+30)
+			tt.MoveTo(ui.Point{X: scroll.X + scroll.W/2, Y: scroll.Y + 30})
 			tt.Advance(time.Second)
 			if !descriptionCardShown(tt) {
 				t.Fatal("card closed as the pointer entered it")
 			}
-			tt.Scroll(scroll.X+scroll.W/2, scroll.Y+30, 0, 180)
+			tt.Scroll(ui.Point{X: scroll.X + scroll.W/2, Y: scroll.Y + 30}, 0, 180)
 			tt.Advance(time.Second)
 			if !descriptionCardShown(tt) {
 				t.Fatal("scrolling dismissed the reading card")
@@ -81,12 +82,12 @@ func TestDescriptionHover(t *testing.T) {
 			if got := descriptionBox(t, tt, "春日影"); got != song {
 				t.Fatalf("scrolling the prose moved the underlying songs: %+v", got)
 			}
-			tt.Move(20, 500)
+			tt.MoveTo(ui.Point{X: 20, Y: 500})
 			tt.Advance(300 * time.Millisecond)
 			if descriptionCardShown(tt) {
 				t.Fatal("card remained after leaving both preview and card")
 			}
-			tt.Move(x, y)
+			tt.MoveTo(ui.Point{X: x, Y: y})
 			tt.Advance(600 * time.Millisecond)
 			if !descriptionCardShown(tt) {
 				t.Fatal("card did not reopen on a new hover")
@@ -100,6 +101,52 @@ func TestDescriptionHover(t *testing.T) {
 	}
 }
 
+func TestNowPlayingOpeningDismissesDescription(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		dwell time.Duration
+	}{
+		{"hover pending", readingHoverDelay - 40*time.Millisecond},
+		{"card open", time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := descriptionApp(pageAlbum, longDescription())
+			a.pl.Cue([]qqmusic.Track{{ID: 7, Name: "宝船", Duration: 200000}})
+			a.comments = commentState{track: 7, loaded: true}
+			tt := ui.NewTester(a.view, 1200, 800)
+			tt.Advance(time.Second)
+			anchor := descriptionBox(t, tt, "简介")
+			hover := ui.Point{X: anchor.X + 20, Y: anchor.Y + anchor.H/2}
+			tt.MoveTo(hover)
+			tt.Advance(tc.dwell)
+			if tc.dwell >= readingHoverDelay {
+				card := descriptionBox(t, tt, "完整简介")
+				tt.MoveTo(ui.Point{X: card.X + 40, Y: card.Y + 30})
+			} else if descriptionCardShown(tt) {
+				t.Fatal("pending hover already opened the description")
+			}
+
+			// A menu shortcut opens Now Playing without moving the pointer.
+			a.setNowPlaying(true)
+			tt.Advance(80 * time.Millisecond)
+			if a.npT <= 0 || a.npT >= 1 || descriptionCardShown(tt) {
+				t.Fatal("expected an opening transition without the description")
+			}
+			tt.Key(0, ui.KeyEscape)
+			tt.Advance(time.Second)
+			if a.nowPlaying || a.npT != 0 {
+				t.Fatal("one Escape did not close Now Playing")
+			}
+			tt.MoveTo(ui.Point{X: 20, Y: 500})
+			tt.MoveTo(hover)
+			tt.Advance(time.Second)
+			if !descriptionCardShown(tt) {
+				t.Fatal("description did not reopen on hover after returning to the album")
+			}
+		})
+	}
+}
+
 // A preview that already fits stays quiet instead of opening a redundant hover card.
 func TestDescriptionFits(t *testing.T) {
 	for _, description := range []string{"MyGO!!!!! 的第一张专辑。", "第一段\n第二段\n第三段"} {
@@ -107,7 +154,7 @@ func TestDescriptionFits(t *testing.T) {
 		tt := ui.NewTester(a.view, 1200, 800)
 		tt.Frame()
 		r := descriptionBox(t, tt, "简介")
-		tt.Move(r.X+10, r.Y+r.H/2)
+		tt.MoveTo(ui.Point{X: r.X + 10, Y: r.Y + r.H/2})
 		tt.Advance(time.Second)
 		if descriptionCardShown(tt) {
 			t.Fatalf("a fitting preview opened a card: %q", description)
@@ -118,11 +165,12 @@ func TestDescriptionFits(t *testing.T) {
 // Keyboard focus reveals long prose and Escape leaves it dismissed while the anchor retains focus.
 func TestDescriptionKeyboard(t *testing.T) {
 	a := newTestApp()
-	tt := ui.NewTester(func(c *ui.Context) {
+	tt := ui.NewTester(func() {
+		c := ui.Current()
 		a.pal = paletteFor(c.Theme())
-		ui.Column(c).Width(400).Padding(24).Children(func() {
-			a.collectionDescription(c, longDescription())
-			ui.Button(c, "下一项")
+		ui.Column().Style(s.Width(400), s.Padding(24)).Children(func() {
+			a.collectionDescription(longDescription())
+			ui.Button("下一项")
 		})
 	}, 800, 600)
 	tt.Frame()
@@ -151,11 +199,11 @@ func TestDescriptionFrames(t *testing.T) {
 	for _, width := range []int{1200, 900} {
 		for _, dark := range []bool{false, true} {
 			a := descriptionApp(pageAlbum, longDescription())
-			tt := ui.NewTester(a.view, width, 800)
+			tt := ui.NewTester(a.view, float32(width), 800)
 			tt.SetDark(dark)
 			tt.Frame()
 			r := descriptionBox(t, tt, "简介")
-			tt.Move(r.X+20, r.Y+r.H/2)
+			tt.MoveTo(ui.Point{X: r.X + 20, Y: r.Y + r.H/2})
 			tt.Advance(time.Second)
 			if !descriptionCardShown(tt) {
 				t.Fatal("no card to capture")
@@ -177,8 +225,8 @@ func TestDescriptionFrames(t *testing.T) {
 				t.Fatal(err)
 			}
 			scroll := descriptionBox(t, tt, "简介内容")
-			tt.Move(scroll.X+30, scroll.Y+30)
-			tt.Scroll(scroll.X+30, scroll.Y+30, 0, 10000)
+			tt.MoveTo(ui.Point{X: scroll.X + 30, Y: scroll.Y + 30})
+			tt.Scroll(ui.Point{X: scroll.X + 30, Y: scroll.Y + 30}, 0, 10000)
 			tt.Advance(time.Second)
 			f, err = os.Create(filepath.Join(dir, name+"-end.png"))
 			if err != nil {

@@ -175,21 +175,27 @@ func TestHiResLookupCancelsInFlightRequests(t *testing.T) {
 			setSession(Session{MusicID: "123", MusicKey: "fixture-key", LoginType: 1})
 			track := Track{ID: 8893, MID: "cancelFixture", SizeHiRes: 1000, NeedsDetails: stage == "details"}
 			RememberTracks([]Track{track})
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			httpClient = &http.Client{Transport: authRoundTripper(func(r *http.Request) (*http.Response, error) {
-				if stage == "FLAC probe" && r.Method == http.MethodPost {
-					return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"code":0,"req_0":{"code":0,"data":{"sip":["https://dl.stream.qqmusic.qq.com/"],"midurlinfo":[{"purl":"RS01fixture.flac"}]}}}`))}, nil
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				canceled := make(chan error, 1)
+				httpClient = &http.Client{Transport: authRoundTripper(func(r *http.Request) (*http.Response, error) {
+					if stage == "FLAC probe" && r.Method == http.MethodPost {
+						return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"code":0,"req_0":{"code":0,"data":{"sip":["https://dl.stream.qqmusic.qq.com/"],"midurlinfo":[{"purl":"RS01fixture.flac"}]}}}`))}, nil
+					}
+					// Shared detail reads cancel asynchronously when the last caller leaves.
+					cancel()
+					<-r.Context().Done()
+					canceled <- r.Context().Err()
+					return nil, r.Context().Err()
+				})}
+				if _, err := SongURLAbove(ctx, track.ID, "hires", "lossless"); !errors.Is(err, context.Canceled) {
+					t.Fatalf("lookup error = %v, want cancellation", err)
 				}
-				cancel()
-				if !errors.Is(r.Context().Err(), context.Canceled) {
-					t.Fatal("request did not inherit the playback context")
+				if err := <-canceled; !errors.Is(err, context.Canceled) {
+					t.Fatalf("HTTP request error = %v, want cancellation", err)
 				}
-				return nil, r.Context().Err()
-			})}
-			if _, err := SongURLAbove(ctx, track.ID, "hires", "lossless"); !errors.Is(err, context.Canceled) {
-				t.Fatalf("lookup error = %v, want cancellation", err)
-			}
+			})
 		})
 	}
 }

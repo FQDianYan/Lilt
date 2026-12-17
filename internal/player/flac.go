@@ -6,7 +6,6 @@ import (
 	"errors"
 	"io"
 	"math"
-	"sync"
 
 	"github.com/mewkiz/flac"
 	"github.com/mewkiz/flac/frame"
@@ -22,41 +21,37 @@ type flacStream struct {
 	info    *meta.StreamInfo
 	start   int64 // the first frame's byte, after the metadata
 	r       *bufio.Reader
+	probe   *bufio.Reader
 	pos     int64      // the frame Read returns next
 	skip    int64      // frames to drop before it, after a seek
 	pend    []float32  // decoded, and not yet read: stereo
 	pcm     []float32  // base of pend, retained as its samples are consumed
 	samples [8][]int32 // the FLAC decoder's temporary PCM, one buffer per channel
 	spec    *spectrum
-	drop    func() // lets the download go, as the stream closes
-	once    sync.Once
 }
 
-func openFLACStream(dl *download, measure bool) (*flacStream, error) {
-	start, err := flacDataStart(dl)
+func openFLACStream(dl *download, from int64) (*flacStream, error) {
+	start, err := flacDataStart(dl, from)
 	if err != nil {
 		return nil, err
 	}
-	from := id3Size(dl)
 	st, err := flac.New(bytes.NewReader(dl.peek(from, int(start-from))))
 	if err != nil {
 		return nil, err
 	}
-	s := &flacStream{dl: dl, info: st.Info, start: start, drop: dl.Close}
-	if s.info.NChannels == 0 || s.info.SampleRate == 0 {
+	if st.Info.NChannels == 0 || st.Info.SampleRate == 0 {
 		return nil, errors.New("flac: no stream info")
 	}
-	if measure {
-		s.spec = newSpectrum(int(s.info.SampleRate))
-	}
-	s.r = bufio.NewReaderSize(&downloadReader{d: dl, pos: start}, 64<<10)
-	return s, nil
+	return &flacStream{
+		dl: dl, info: st.Info, start: start,
+		spec: newSpectrum(int(st.Info.SampleRate)),
+		r:    bufio.NewReaderSize(&downloadReader{d: dl, pos: start}, 64<<10),
+	}, nil
 }
 
 // flacDataStart returns where a FLAC file's first frame starts, after its
 // ID3 tag, if any, and its metadata blocks.
-func flacDataStart(dl *download) (int64, error) {
-	off := id3Size(dl)
+func flacDataStart(dl *download, off int64) (int64, error) {
 	if dl.waitFor(off+4) < off+4 || string(dl.peek(off, 4)) != "fLaC" {
 		return 0, errors.New("flac: not a FLAC file")
 	}
@@ -149,12 +144,15 @@ func (s *flacStream) decode(f *frame.Frame) {
 		right = f.Subframes[1].Samples
 	}
 	scale := float32(1 / math.Exp2(float64(f.BitsPerSample-1)))
-	if cap(s.pcm) < int(n)*2 {
-		s.pcm = make([]float32, n*2)
+	count := int(n - from)
+	if cap(s.pcm) < count*2 {
+		s.pcm = make([]float32, count*2)
 	}
-	out := s.pcm[:0]
-	for i := from; i < n; i++ {
-		out = append(out, float32(left[i])*scale, float32(right[i])*scale)
+	out := s.pcm[:count*2]
+	for i := range count {
+		idx := from + int64(i)
+		out[2*i] = float32(left[idx]) * scale
+		out[2*i+1] = float32(right[idx]) * scale
 	}
 	s.pend = out
 }
@@ -204,7 +202,11 @@ func (s *flacStream) SetPosition(target int64) error {
 			loOff, lo = off, at
 		}
 	}
-	s.r = bufio.NewReaderSize(&downloadReader{d: s.dl, pos: loOff}, 64<<10)
+	if s.r == nil {
+		s.r = bufio.NewReaderSize(&downloadReader{d: s.dl, pos: loOff}, 64<<10)
+	} else {
+		s.r.Reset(&downloadReader{d: s.dl, pos: loOff})
+	}
 	s.pos, s.skip, s.pend = target, target-lo, s.pend[:0]
 	s.spec.seek()
 	return nil
@@ -216,10 +218,13 @@ func (s *flacStream) SetPosition(target int64) error {
 func (s *flacStream) frameAfter(off, end int64) (int64, int64, bool) {
 	w := window{dl: s.dl}
 	for ; off+2 < end; off++ {
-		if s.dl.waitFor(off+2) < off+2 {
+		if !w.ensure(off + 2) {
 			return 0, 0, false
 		}
 		b := w.at(off, 2)
+		if len(b) < 2 {
+			return 0, 0, false
+		}
 		if b[0] != 0xff || b[1]&0xfe != 0xf8 {
 			continue
 		}
@@ -239,7 +244,12 @@ func (s *flacStream) frameAt(off int64) (at int64, ok bool) {
 			ok = false
 		}
 	}()
-	f, err := s.parse(bufio.NewReaderSize(&downloadReader{d: s.dl, pos: off}, 16<<10), nil)
+	if s.probe == nil {
+		s.probe = bufio.NewReaderSize(&downloadReader{d: s.dl, pos: off}, 16<<10)
+	} else {
+		s.probe.Reset(&downloadReader{d: s.dl, pos: off})
+	}
+	f, err := s.parse(s.probe, s.samples[:])
 	if err != nil || f.Channels.Count() != int(s.info.NChannels) {
 		return 0, false
 	}
@@ -252,7 +262,7 @@ func (s *flacStream) frameAt(off int64) (at int64, ok bool) {
 }
 
 func (s *flacStream) Close() error {
-	s.once.Do(s.drop)
+	s.dl.Close()
 	return nil
 }
 

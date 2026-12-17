@@ -210,8 +210,7 @@ func TestNoRenamingLikedSongs(t *testing.T) {
 	}
 }
 
-// Deleting the playlist shown, once confirmed, takes it from the sidebar
-// and goes back to the page before, with no way forward to it.
+// Deleting a playlist opened from Charts returns to the Charts root.
 func TestDeletePlaylist(t *testing.T) {
 	ids := make(chan int64, 1)
 	deletePlaylist = func(id int64) error { ids <- id; return nil }
@@ -246,8 +245,25 @@ func TestDeletePlaylist(t *testing.T) {
 	if a.editable(10) != nil {
 		t.Error("the sidebar still lists it")
 	}
-	if a.route.page != pageCharts || len(a.history) != 0 || len(a.forward) != 0 {
-		t.Errorf("on %+v, history %v, forward %v; want the charts with nowhere to go", a.route, a.history, a.forward)
+	if a.route.page != pageCharts || len(a.history) != 0 {
+		t.Errorf("want Charts root, got %+v, history %v", a.route, a.history)
+	}
+}
+
+// Removing a sidebar root while viewing its child must not promote that child to a root.
+func TestDeletePlaylistRoot(t *testing.T) {
+	ids := make(chan int64, 1)
+	original := deletePlaylist
+	deletePlaylist = func(id int64) error { ids <- id; return nil }
+	defer func() { deletePlaylist = original }()
+	a := editTestApp()
+	a.pageState()
+	a.albums[8] = catalogApp().albums[8]
+	a.open(route{page: pageAlbum, id: 8})
+	a.confirmDelete(a.playlists[10])
+	a.deleteChosen()
+	if wait(t, ids, "root deletion") != 10 || a.route.page != pageHome || len(a.history) != 0 || len(a.pageStates) != 0 {
+		t.Fatalf("route %+v, history %v, states %v", a.route, a.history, a.pageStates)
 	}
 }
 
@@ -297,7 +313,6 @@ func TestUnfavoritePlaylist(t *testing.T) {
 			a.pl.Cue(a.playlists[20].Tracks)
 			a.route = route{page: pagePlaylist, id: 20}
 			a.history = []route{{page: pageCharts}, a.route}
-			a.forward = []route{a.route}
 			tt := ui.NewTester(a.view, 1200, 800)
 			tt.Frame()
 			if entry == "sidebar" {
@@ -327,8 +342,8 @@ func TestUnfavoritePlaylist(t *testing.T) {
 			if got := <-calls; got != (call{id: 20}) {
 				t.Errorf("wrong operation: %+v", got)
 			}
-			if a.route.page != pageCharts || len(a.history) != 0 || len(a.forward) != 0 {
-				t.Errorf("removed playlist still in navigation: route=%+v, history=%v, forward=%v", a.route, a.history, a.forward)
+			if a.route.page != pageCharts || len(a.history) != 0 {
+				t.Errorf("removed playlist still in navigation: route=%+v, history=%v", a.route, a.history)
 			}
 			if q := a.pl.Queue(); len(q) != 2 || q[0].ID != 1 || q[1].ID != 2 {
 				t.Errorf("unfavoriting changed the playing queue: %v", q)
@@ -651,9 +666,12 @@ func TestSearchMineUsesDiskCacheAndBoundsMemory(t *testing.T) {
 		}
 	}
 
-	var fetched sync.Map
+	var fetchedMu sync.Mutex
+	fetched := map[int64]bool{}
 	mineDetail = func(id int64) (*qqmusic.Playlist, error) {
-		fetched.Store(id, true)
+		fetchedMu.Lock()
+		fetched[id] = true
+		fetchedMu.Unlock()
 		return &qqmusic.Playlist{
 			ID:     id,
 			Name:   fmt.Sprintf("网络%d", id),
@@ -666,10 +684,8 @@ func TestSearchMineUsesDiskCacheAndBoundsMemory(t *testing.T) {
 	a.searchMine(r, d)
 	pumpPosted(t, posted, func() bool { return d.page.loaded })
 
-	for _, id := range []int64{1001, 1002} {
-		if _, hit := fetched.Load(id); hit {
-			t.Fatalf("searchMine hit network for disk-cached playlist %d", id)
-		}
+	if fetched[1001] || fetched[1002] {
+		t.Fatalf("searchMine hit network for disk-cached playlists: %+v", fetched)
 	}
 	if len(d.res.Songs) != total {
 		t.Fatalf("matched %d songs, want %d", len(d.res.Songs), total)

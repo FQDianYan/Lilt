@@ -15,6 +15,9 @@ import (
 // Cue makes tracks the queue, in order, with the first current.
 func (p *Player) Cue(tracks []qqmusic.Track) {
 	p.queue = tracks
+	if p.radioIDs != nil {
+		p.indexRadioQueue()
+	}
 	p.order = make([]int, len(tracks))
 	for i := range p.order {
 		p.order[i] = i
@@ -22,6 +25,7 @@ func (p *Player) Cue(tracks []qqmusic.Track) {
 	p.at = 0
 	p.track = &p.queue[0]
 	p.selectedSkipped = false
+	p.markQueueChanged()
 }
 
 // SetLyrics gives the current track lines, as loaded.

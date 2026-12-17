@@ -1,20 +1,21 @@
 /build/
 /.mygo/
 mygo_windows_*.syso
-/netease-music-mygo
 /node_modules/
 /.tools/
 /lilt
 /lilt.exe
 /design/
-/docs/plans/
 
 debug.log
 RELEASING.md
 
 # Local development configuration
 /AGENTS.md
-/.agents/
+/.agents/*
+!/.agents/skills/
+/.agents/skills/*
+!/.agents/skills/mygo-maintenance/
 /.codex/
 /.trellis/
 /.gitattributes

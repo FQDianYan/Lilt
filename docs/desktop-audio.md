@@ -172,4 +172,4 @@ CGO_ENABLED=0 GOOS=js GOARCH=wasm go test -c -o /tmp/mygo-audio-web.test.wasm gi
 - Android 与 iOS 仅验证构建约束文件选择，不包含移动端完整应用打包与运行测试；
 - 交叉编译与单元测试通过不替代目标平台上真实物理 DAC 的硬件切频锁定耗时测量。
 
-本次评审问题、对应修订、验证命令与尚未完成的目标 DAC 验证见[评审修订记录](audio-review-response.md)。
+当前版本的桌面音频补丁及验证命令见[本地依赖补丁](../patches/README.md#桌面音频)。

@@ -1,5 +1,75 @@
 # 更新日志
 
+## 0.7.0
+
+- 全新重设计搜索页面，新增综合结果、热搜与歌单搜索
+- 简化页面导航结构，移除顶栏前进按钮与侧边栏每日推荐入口
+- 优化日韩曲目与歌词排版，降低内存占用并提升播放页流畅度
+- 重绘 macOS 菜单栏图标，并优化刘海歌词逐字效果
+- 修复 Windows 任务栏控制与 Linux 桌面歌词等多项体验问题
+
+> 感谢 [@FQDianYan](https://github.com/FQDianYan) 对本版本的贡献（PR #15）。
+
+### 下载指南
+
+| 处理器架构 | Windows | macOS | Linux |
+| :--- | :--- | :--- | :--- |
+| amd64 | [安装包 .exe](https://github.com/Amamiya23/Lilt/releases/download/v0.7.0/lilt-setup-0.7.0-amd64.exe) | [安装包 .dmg](https://github.com/Amamiya23/Lilt/releases/download/v0.7.0/lilt-0.7.0-amd64.dmg) | [.deb](https://github.com/Amamiya23/Lilt/releases/download/v0.7.0/lilt_0.7.0_amd64.deb) · [.tar.gz](https://github.com/Amamiya23/Lilt/releases/download/v0.7.0/lilt-0.7.0-linux-amd64.tar.gz) |
+| arm64 | [安装包 .exe](https://github.com/Amamiya23/Lilt/releases/download/v0.7.0/lilt-setup-0.7.0-arm64.exe) | [安装包 .dmg](https://github.com/Amamiya23/Lilt/releases/download/v0.7.0/lilt-0.7.0-arm64.dmg) | [.deb](https://github.com/Amamiya23/Lilt/releases/download/v0.7.0/lilt_0.7.0_arm64.deb) · [.tar.gz](https://github.com/Amamiya23/Lilt/releases/download/v0.7.0/lilt-0.7.0-linux-arm64.tar.gz) |
+
+> Linux：Ubuntu / Debian 等支持 deb 的发行版选 `.deb`，其他发行版选 `.tar.gz`。
+
+## 0.6.3
+
+- 优化整体性能，降低内存开销
+- 打磨界面与交互细节，修复多项问题
+- 移除间奏热评功能
+- 修复 Linux 窗口按钮与系统外观同步等体验问题
+
+> 感谢 [@FQDianYan](https://github.com/FQDianYan) 对本版本的贡献（PR #7、#8、#9）。
+
+### 下载指南
+
+| 处理器架构 | Windows | macOS | Linux |
+| :--- | :--- | :--- | :--- |
+| amd64 | [安装包 .exe](https://github.com/Amamiya23/Lilt/releases/download/v0.6.3/lilt-setup-0.6.3-amd64.exe) | [安装包 .dmg](https://github.com/Amamiya23/Lilt/releases/download/v0.6.3/lilt-0.6.3-amd64.dmg) | [.deb](https://github.com/Amamiya23/Lilt/releases/download/v0.6.3/lilt_0.6.3_amd64.deb) · [.tar.gz](https://github.com/Amamiya23/Lilt/releases/download/v0.6.3/lilt-0.6.3-linux-amd64.tar.gz) |
+| arm64 | [安装包 .exe](https://github.com/Amamiya23/Lilt/releases/download/v0.6.3/lilt-setup-0.6.3-arm64.exe) | [安装包 .dmg](https://github.com/Amamiya23/Lilt/releases/download/v0.6.3/lilt-0.6.3-arm64.dmg) | [.deb](https://github.com/Amamiya23/Lilt/releases/download/v0.6.3/lilt_0.6.3_arm64.deb) · [.tar.gz](https://github.com/Amamiya23/Lilt/releases/download/v0.6.3/lilt-0.6.3-linux-arm64.tar.gz) |
+
+> Linux：Ubuntu / Debian 等支持 deb 的发行版选 `.deb`，其他发行版选 `.tar.gz`。
+
+## 0.6.2
+
+- 修复 v0.6.1 为衔接仓库迁移而仓促发版所遗留的多项体验问题
+
+### 下载指南
+
+| 处理器架构 | Windows | macOS | Linux |
+| :--- | :--- | :--- | :--- |
+| amd64 | [安装包 .exe](https://github.com/Amamiya23/Lilt/releases/download/v0.6.2/lilt-setup-0.6.2-amd64.exe) | [安装包 .dmg](https://github.com/Amamiya23/Lilt/releases/download/v0.6.2/lilt-0.6.2-amd64.dmg) | [.deb](https://github.com/Amamiya23/Lilt/releases/download/v0.6.2/lilt_0.6.2_amd64.deb) · [.tar.gz](https://github.com/Amamiya23/Lilt/releases/download/v0.6.2/lilt-0.6.2-linux-amd64.tar.gz) |
+| arm64 | [安装包 .exe](https://github.com/Amamiya23/Lilt/releases/download/v0.6.2/lilt-setup-0.6.2-arm64.exe) | [安装包 .dmg](https://github.com/Amamiya23/Lilt/releases/download/v0.6.2/lilt-0.6.2-arm64.dmg) | [.deb](https://github.com/Amamiya23/Lilt/releases/download/v0.6.2/lilt_0.6.2_arm64.deb) · [.tar.gz](https://github.com/Amamiya23/Lilt/releases/download/v0.6.2/lilt-0.6.2-linux-arm64.tar.gz) |
+
+> Linux：Ubuntu / Debian 等支持 deb 的发行版选 `.deb`，其他发行版选 `.tar.gz`。
+
+## 0.6.1
+
+- 重构播放页歌词排版与无边框居中顶栏
+- 首页新增启动缓存，加快启动加载
+- 设置页支持缓存目录在线迁移
+- 优化歌词排版、音频处理与列表并发加载性能
+- 修复 Linux 主题窗口按钮裁切问题
+- 升级 MyGo 至 v1.0.0-beta.2，并将项目仓库与自动更新源迁移至 `Amamiya23/Lilt`
+
+> 感谢 [@CWalkene](https://github.com/CWalkene)、[@FQDianYan](https://github.com/FQDianYan) 对本版本的贡献（PR #57、#58、#59、#61）。
+
+### 下载指南
+
+| 处理器架构 | Windows | macOS | Linux |
+| :--- | :--- | :--- | :--- |
+| amd64 | [安装包 .exe](https://github.com/Amamiya23/Lilt/releases/download/v0.6.1/lilt-setup-0.6.1-amd64.exe) | [安装包 .dmg](https://github.com/Amamiya23/Lilt/releases/download/v0.6.1/lilt-0.6.1-amd64.dmg) | [.deb](https://github.com/Amamiya23/Lilt/releases/download/v0.6.1/lilt_0.6.1_amd64.deb) · [.tar.gz](https://github.com/Amamiya23/Lilt/releases/download/v0.6.1/lilt-0.6.1-linux-amd64.tar.gz) |
+| arm64 | [安装包 .exe](https://github.com/Amamiya23/Lilt/releases/download/v0.6.1/lilt-setup-0.6.1-arm64.exe) | [安装包 .dmg](https://github.com/Amamiya23/Lilt/releases/download/v0.6.1/lilt-0.6.1-arm64.dmg) | [.deb](https://github.com/Amamiya23/Lilt/releases/download/v0.6.1/lilt_0.6.1_arm64.deb) · [.tar.gz](https://github.com/Amamiya23/Lilt/releases/download/v0.6.1/lilt-0.6.1-linux-arm64.tar.gz) |
+
+> Linux：Ubuntu / Debian 等支持 deb 的发行版选 `.deb`，其他发行版选 `.tar.gz`。
+
 ## 0.6.0
 
 - Windows 新增任务栏缩略图播放控制栏
@@ -13,8 +83,8 @@
 
 | 处理器架构 | Windows | macOS | Linux |
 | :--- | :--- | :--- | :--- |
-| amd64 | [安装包 .exe](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.6.0/lilt-setup-0.6.0-amd64.exe) | [安装包 .dmg](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.6.0/lilt-0.6.0-amd64.dmg) | [.deb](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.6.0/lilt_0.6.0_amd64.deb) · [.tar.gz](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.6.0/lilt-0.6.0-linux-amd64.tar.gz) |
-| arm64 | [安装包 .exe](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.6.0/lilt-setup-0.6.0-arm64.exe) | [安装包 .dmg](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.6.0/lilt-0.6.0-arm64.dmg) | [.deb](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.6.0/lilt_0.6.0_arm64.deb) · [.tar.gz](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.6.0/lilt-0.6.0-linux-arm64.tar.gz) |
+| amd64 | [安装包 .exe](https://github.com/Amamiya23/Lilt/releases/download/v0.6.0/lilt-setup-0.6.0-amd64.exe) | [安装包 .dmg](https://github.com/Amamiya23/Lilt/releases/download/v0.6.0/lilt-0.6.0-amd64.dmg) | [.deb](https://github.com/Amamiya23/Lilt/releases/download/v0.6.0/lilt_0.6.0_amd64.deb) · [.tar.gz](https://github.com/Amamiya23/Lilt/releases/download/v0.6.0/lilt-0.6.0-linux-amd64.tar.gz) |
+| arm64 | [安装包 .exe](https://github.com/Amamiya23/Lilt/releases/download/v0.6.0/lilt-setup-0.6.0-arm64.exe) | [安装包 .dmg](https://github.com/Amamiya23/Lilt/releases/download/v0.6.0/lilt-0.6.0-arm64.dmg) | [.deb](https://github.com/Amamiya23/Lilt/releases/download/v0.6.0/lilt_0.6.0_arm64.deb) · [.tar.gz](https://github.com/Amamiya23/Lilt/releases/download/v0.6.0/lilt-0.6.0-linux-arm64.tar.gz) |
 
 > Linux：Ubuntu / Debian 等支持 deb 的发行版选 `.deb`，其他发行版选 `.tar.gz`。
 
@@ -31,8 +101,8 @@
 
 | 处理器架构 | Windows | macOS | Linux |
 | :--- | :--- | :--- | :--- |
-| amd64 | [安装包 .exe](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.5.2/lilt-setup-0.5.2-amd64.exe) | [安装包 .dmg](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.5.2/lilt-0.5.2-amd64.dmg) | [.deb](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.5.2/lilt_0.5.2_amd64.deb) · [.tar.gz](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.5.2/lilt-0.5.2-linux-amd64.tar.gz) |
-| arm64 | [安装包 .exe](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.5.2/lilt-setup-0.5.2-arm64.exe) | [安装包 .dmg](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.5.2/lilt-0.5.2-arm64.dmg) | [.deb](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.5.2/lilt_0.5.2_arm64.deb) · [.tar.gz](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.5.2/lilt-0.5.2-linux-arm64.tar.gz) |
+| amd64 | [安装包 .exe](https://github.com/Amamiya23/Lilt/releases/download/v0.5.2/lilt-setup-0.5.2-amd64.exe) | [安装包 .dmg](https://github.com/Amamiya23/Lilt/releases/download/v0.5.2/lilt-0.5.2-amd64.dmg) | [.deb](https://github.com/Amamiya23/Lilt/releases/download/v0.5.2/lilt_0.5.2_amd64.deb) · [.tar.gz](https://github.com/Amamiya23/Lilt/releases/download/v0.5.2/lilt-0.5.2-linux-amd64.tar.gz) |
+| arm64 | [安装包 .exe](https://github.com/Amamiya23/Lilt/releases/download/v0.5.2/lilt-setup-0.5.2-arm64.exe) | [安装包 .dmg](https://github.com/Amamiya23/Lilt/releases/download/v0.5.2/lilt-0.5.2-arm64.dmg) | [.deb](https://github.com/Amamiya23/Lilt/releases/download/v0.5.2/lilt_0.5.2_arm64.deb) · [.tar.gz](https://github.com/Amamiya23/Lilt/releases/download/v0.5.2/lilt-0.5.2-linux-arm64.tar.gz) |
 
 > Linux：Ubuntu / Debian 等支持 deb 的发行版选 `.deb`，其他发行版选 `.tar.gz`。
 
@@ -50,8 +120,8 @@
 
 | 处理器架构 | Windows | macOS | Linux |
 | :--- | :--- | :--- | :--- |
-| amd64 | [安装包 .exe](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.5.1/lilt-setup-0.5.1-amd64.exe) | [安装包 .dmg](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.5.1/lilt-0.5.1-amd64.dmg) | [.deb](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.5.1/lilt_0.5.1_amd64.deb) · [.tar.gz](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.5.1/lilt-0.5.1-linux-amd64.tar.gz) |
-| arm64 | [安装包 .exe](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.5.1/lilt-setup-0.5.1-arm64.exe) | [安装包 .dmg](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.5.1/lilt-0.5.1-arm64.dmg) | [.deb](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.5.1/lilt_0.5.1_arm64.deb) · [.tar.gz](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.5.1/lilt-0.5.1-linux-arm64.tar.gz) |
+| amd64 | [安装包 .exe](https://github.com/Amamiya23/Lilt/releases/download/v0.5.1/lilt-setup-0.5.1-amd64.exe) | [安装包 .dmg](https://github.com/Amamiya23/Lilt/releases/download/v0.5.1/lilt-0.5.1-amd64.dmg) | [.deb](https://github.com/Amamiya23/Lilt/releases/download/v0.5.1/lilt_0.5.1_amd64.deb) · [.tar.gz](https://github.com/Amamiya23/Lilt/releases/download/v0.5.1/lilt-0.5.1-linux-amd64.tar.gz) |
+| arm64 | [安装包 .exe](https://github.com/Amamiya23/Lilt/releases/download/v0.5.1/lilt-setup-0.5.1-arm64.exe) | [安装包 .dmg](https://github.com/Amamiya23/Lilt/releases/download/v0.5.1/lilt-0.5.1-arm64.dmg) | [.deb](https://github.com/Amamiya23/Lilt/releases/download/v0.5.1/lilt_0.5.1_arm64.deb) · [.tar.gz](https://github.com/Amamiya23/Lilt/releases/download/v0.5.1/lilt-0.5.1-linux-arm64.tar.gz) |
 
 > Linux：Ubuntu / Debian 等支持 deb 的发行版选 `.deb`，其他发行版选 `.tar.gz`。
 
@@ -70,8 +140,8 @@
 
 | 处理器架构 | Windows | macOS | Linux |
 | :--- | :--- | :--- | :--- |
-| amd64 | [安装包 .exe](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.5.0/lilt-setup-0.5.0-amd64.exe) | [安装包 .dmg](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.5.0/lilt-0.5.0-amd64.dmg) | [.deb](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.5.0/lilt_0.5.0_amd64.deb) · [.tar.gz](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.5.0/lilt-0.5.0-linux-amd64.tar.gz) |
-| arm64 | [安装包 .exe](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.5.0/lilt-setup-0.5.0-arm64.exe) | [安装包 .dmg](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.5.0/lilt-0.5.0-arm64.dmg) | [.deb](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.5.0/lilt_0.5.0_arm64.deb) · [.tar.gz](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.5.0/lilt-0.5.0-linux-arm64.tar.gz) |
+| amd64 | [安装包 .exe](https://github.com/Amamiya23/Lilt/releases/download/v0.5.0/lilt-setup-0.5.0-amd64.exe) | [安装包 .dmg](https://github.com/Amamiya23/Lilt/releases/download/v0.5.0/lilt-0.5.0-amd64.dmg) | [.deb](https://github.com/Amamiya23/Lilt/releases/download/v0.5.0/lilt_0.5.0_amd64.deb) · [.tar.gz](https://github.com/Amamiya23/Lilt/releases/download/v0.5.0/lilt-0.5.0-linux-amd64.tar.gz) |
+| arm64 | [安装包 .exe](https://github.com/Amamiya23/Lilt/releases/download/v0.5.0/lilt-setup-0.5.0-arm64.exe) | [安装包 .dmg](https://github.com/Amamiya23/Lilt/releases/download/v0.5.0/lilt-0.5.0-arm64.dmg) | [.deb](https://github.com/Amamiya23/Lilt/releases/download/v0.5.0/lilt_0.5.0_arm64.deb) · [.tar.gz](https://github.com/Amamiya23/Lilt/releases/download/v0.5.0/lilt-0.5.0-linux-arm64.tar.gz) |
 
 > Linux：Ubuntu / Debian 等支持 deb 的发行版选 `.deb`，其他发行版选 `.tar.gz`。
 
@@ -84,8 +154,8 @@
 
 | 处理器架构 | Windows | macOS | Linux |
 | :--- | :--- | :--- | :--- |
-| amd64 | [安装包 .exe](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.4.4/lilt-setup-0.4.4-amd64.exe) | [安装包 .dmg](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.4.4/lilt-0.4.4-amd64.dmg) | [.deb](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.4.4/lilt_0.4.4_amd64.deb) · [.tar.gz](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.4.4/lilt-0.4.4-linux-amd64.tar.gz) |
-| arm64 | [安装包 .exe](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.4.4/lilt-setup-0.4.4-arm64.exe) | [安装包 .dmg](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.4.4/lilt-0.4.4-arm64.dmg) | [.deb](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.4.4/lilt_0.4.4_arm64.deb) · [.tar.gz](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.4.4/lilt-0.4.4-linux-arm64.tar.gz) |
+| amd64 | [安装包 .exe](https://github.com/Amamiya23/Lilt/releases/download/v0.4.4/lilt-setup-0.4.4-amd64.exe) | [安装包 .dmg](https://github.com/Amamiya23/Lilt/releases/download/v0.4.4/lilt-0.4.4-amd64.dmg) | [.deb](https://github.com/Amamiya23/Lilt/releases/download/v0.4.4/lilt_0.4.4_amd64.deb) · [.tar.gz](https://github.com/Amamiya23/Lilt/releases/download/v0.4.4/lilt-0.4.4-linux-amd64.tar.gz) |
+| arm64 | [安装包 .exe](https://github.com/Amamiya23/Lilt/releases/download/v0.4.4/lilt-setup-0.4.4-arm64.exe) | [安装包 .dmg](https://github.com/Amamiya23/Lilt/releases/download/v0.4.4/lilt-0.4.4-arm64.dmg) | [.deb](https://github.com/Amamiya23/Lilt/releases/download/v0.4.4/lilt_0.4.4_arm64.deb) · [.tar.gz](https://github.com/Amamiya23/Lilt/releases/download/v0.4.4/lilt-0.4.4-linux-arm64.tar.gz) |
 
 > Linux：Ubuntu / Debian 等支持 deb 的发行版选 `.deb`，其他发行版选 `.tar.gz`。
 
@@ -100,8 +170,8 @@
 
 | 处理器架构 | Windows | macOS | Linux |
 | :--- | :--- | :--- | :--- |
-| amd64 | [安装包 .exe](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.4.3/lilt-setup-0.4.3-amd64.exe) | [安装包 .dmg](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.4.3/lilt-0.4.3-amd64.dmg) | [.deb](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.4.3/lilt_0.4.3_amd64.deb) · [.tar.gz](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.4.3/lilt-0.4.3-linux-amd64.tar.gz) |
-| arm64 | [安装包 .exe](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.4.3/lilt-setup-0.4.3-arm64.exe) | [安装包 .dmg](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.4.3/lilt-0.4.3-arm64.dmg) | [.deb](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.4.3/lilt_0.4.3_arm64.deb) · [.tar.gz](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.4.3/lilt-0.4.3-linux-arm64.tar.gz) |
+| amd64 | [安装包 .exe](https://github.com/Amamiya23/Lilt/releases/download/v0.4.3/lilt-setup-0.4.3-amd64.exe) | [安装包 .dmg](https://github.com/Amamiya23/Lilt/releases/download/v0.4.3/lilt-0.4.3-amd64.dmg) | [.deb](https://github.com/Amamiya23/Lilt/releases/download/v0.4.3/lilt_0.4.3_amd64.deb) · [.tar.gz](https://github.com/Amamiya23/Lilt/releases/download/v0.4.3/lilt-0.4.3-linux-amd64.tar.gz) |
+| arm64 | [安装包 .exe](https://github.com/Amamiya23/Lilt/releases/download/v0.4.3/lilt-setup-0.4.3-arm64.exe) | [安装包 .dmg](https://github.com/Amamiya23/Lilt/releases/download/v0.4.3/lilt-0.4.3-arm64.dmg) | [.deb](https://github.com/Amamiya23/Lilt/releases/download/v0.4.3/lilt_0.4.3_arm64.deb) · [.tar.gz](https://github.com/Amamiya23/Lilt/releases/download/v0.4.3/lilt-0.4.3-linux-arm64.tar.gz) |
 
 > Linux：Ubuntu / Debian 等支持 deb 的发行版选 `.deb`，其他发行版选 `.tar.gz`。
 
@@ -117,8 +187,8 @@
 
 | 处理器架构 | Windows | macOS | Linux |
 | :--- | :--- | :--- | :--- |
-| amd64 | [安装包 .exe](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.4.2/lilt-setup-0.4.2-amd64.exe) | [安装包 .dmg](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.4.2/lilt-0.4.2-amd64.dmg) | [.deb](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.4.2/lilt_0.4.2_amd64.deb) · [.tar.gz](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.4.2/lilt-0.4.2-linux-amd64.tar.gz) |
-| arm64 | [安装包 .exe](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.4.2/lilt-setup-0.4.2-arm64.exe) | [安装包 .dmg](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.4.2/lilt-0.4.2-arm64.dmg) | [.deb](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.4.2/lilt_0.4.2_arm64.deb) · [.tar.gz](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.4.2/lilt-0.4.2-linux-arm64.tar.gz) |
+| amd64 | [安装包 .exe](https://github.com/Amamiya23/Lilt/releases/download/v0.4.2/lilt-setup-0.4.2-amd64.exe) | [安装包 .dmg](https://github.com/Amamiya23/Lilt/releases/download/v0.4.2/lilt-0.4.2-amd64.dmg) | [.deb](https://github.com/Amamiya23/Lilt/releases/download/v0.4.2/lilt_0.4.2_amd64.deb) · [.tar.gz](https://github.com/Amamiya23/Lilt/releases/download/v0.4.2/lilt-0.4.2-linux-amd64.tar.gz) |
+| arm64 | [安装包 .exe](https://github.com/Amamiya23/Lilt/releases/download/v0.4.2/lilt-setup-0.4.2-arm64.exe) | [安装包 .dmg](https://github.com/Amamiya23/Lilt/releases/download/v0.4.2/lilt-0.4.2-arm64.dmg) | [.deb](https://github.com/Amamiya23/Lilt/releases/download/v0.4.2/lilt_0.4.2_arm64.deb) · [.tar.gz](https://github.com/Amamiya23/Lilt/releases/download/v0.4.2/lilt-0.4.2-linux-arm64.tar.gz) |
 
 > Linux：Ubuntu / Debian 等支持 deb 的发行版选 `.deb`，其他发行版选 `.tar.gz`。
 
@@ -133,8 +203,8 @@
 
 | 处理器架构 | Windows | macOS | Linux |
 | :--- | :--- | :--- | :--- |
-| amd64 | [安装包 .exe](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.4.1/lilt-setup-0.4.1-amd64.exe) | [安装包 .dmg](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.4.1/lilt-0.4.1-amd64.dmg) | [.deb](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.4.1/lilt_0.4.1_amd64.deb) · [.tar.gz](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.4.1/lilt-0.4.1-linux-amd64.tar.gz) |
-| arm64 | [安装包 .exe](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.4.1/lilt-setup-0.4.1-arm64.exe) | [安装包 .dmg](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.4.1/lilt-0.4.1-arm64.dmg) | [.deb](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.4.1/lilt_0.4.1_arm64.deb) · [.tar.gz](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.4.1/lilt-0.4.1-linux-arm64.tar.gz) |
+| amd64 | [安装包 .exe](https://github.com/Amamiya23/Lilt/releases/download/v0.4.1/lilt-setup-0.4.1-amd64.exe) | [安装包 .dmg](https://github.com/Amamiya23/Lilt/releases/download/v0.4.1/lilt-0.4.1-amd64.dmg) | [.deb](https://github.com/Amamiya23/Lilt/releases/download/v0.4.1/lilt_0.4.1_amd64.deb) · [.tar.gz](https://github.com/Amamiya23/Lilt/releases/download/v0.4.1/lilt-0.4.1-linux-amd64.tar.gz) |
+| arm64 | [安装包 .exe](https://github.com/Amamiya23/Lilt/releases/download/v0.4.1/lilt-setup-0.4.1-arm64.exe) | [安装包 .dmg](https://github.com/Amamiya23/Lilt/releases/download/v0.4.1/lilt-0.4.1-arm64.dmg) | [.deb](https://github.com/Amamiya23/Lilt/releases/download/v0.4.1/lilt_0.4.1_arm64.deb) · [.tar.gz](https://github.com/Amamiya23/Lilt/releases/download/v0.4.1/lilt-0.4.1-linux-arm64.tar.gz) |
 
 > Linux：Ubuntu / Debian 等支持 deb 的发行版选 `.deb`，其他发行版选 `.tar.gz`。
 
@@ -157,8 +227,8 @@
 
 | 处理器架构 | Windows | macOS | Linux |
 | :--- | :--- | :--- | :--- |
-| amd64 | [安装包 .exe](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.4.0/lilt-setup-0.4.0-amd64.exe) | [安装包 .dmg](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.4.0/lilt-0.4.0-amd64.dmg) | [.deb](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.4.0/lilt_0.4.0_amd64.deb) · [.tar.gz](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.4.0/lilt-0.4.0-linux-amd64.tar.gz) |
-| arm64 | [安装包 .exe](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.4.0/lilt-setup-0.4.0-arm64.exe) | [安装包 .dmg](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.4.0/lilt-0.4.0-arm64.dmg) | [.deb](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.4.0/lilt_0.4.0_arm64.deb) · [.tar.gz](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.4.0/lilt-0.4.0-linux-arm64.tar.gz) |
+| amd64 | [安装包 .exe](https://github.com/Amamiya23/Lilt/releases/download/v0.4.0/lilt-setup-0.4.0-amd64.exe) | [安装包 .dmg](https://github.com/Amamiya23/Lilt/releases/download/v0.4.0/lilt-0.4.0-amd64.dmg) | [.deb](https://github.com/Amamiya23/Lilt/releases/download/v0.4.0/lilt_0.4.0_amd64.deb) · [.tar.gz](https://github.com/Amamiya23/Lilt/releases/download/v0.4.0/lilt-0.4.0-linux-amd64.tar.gz) |
+| arm64 | [安装包 .exe](https://github.com/Amamiya23/Lilt/releases/download/v0.4.0/lilt-setup-0.4.0-arm64.exe) | [安装包 .dmg](https://github.com/Amamiya23/Lilt/releases/download/v0.4.0/lilt-0.4.0-arm64.dmg) | [.deb](https://github.com/Amamiya23/Lilt/releases/download/v0.4.0/lilt_0.4.0_arm64.deb) · [.tar.gz](https://github.com/Amamiya23/Lilt/releases/download/v0.4.0/lilt-0.4.0-linux-arm64.tar.gz) |
 
 > Linux：Ubuntu / Debian 等支持 deb 的发行版选 `.deb`，其他发行版选 `.tar.gz`。
 
@@ -173,8 +243,8 @@
 
 | 处理器架构 | Windows | macOS | Linux |
 | :--- | :--- | :--- | :--- |
-| amd64 | [安装包 .exe](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.3.0/lilt-setup-0.3.0-amd64.exe) | [安装包 .dmg](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.3.0/lilt-0.3.0-amd64.dmg) | [.deb](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.3.0/lilt_0.3.0_amd64.deb) · [.tar.gz](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.3.0/lilt-0.3.0-linux-amd64.tar.gz) |
-| arm64 | [安装包 .exe](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.3.0/lilt-setup-0.3.0-arm64.exe) | [安装包 .dmg](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.3.0/lilt-0.3.0-arm64.dmg) | [.deb](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.3.0/lilt_0.3.0_arm64.deb) · [.tar.gz](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.3.0/lilt-0.3.0-linux-arm64.tar.gz) |
+| amd64 | [安装包 .exe](https://github.com/Amamiya23/Lilt/releases/download/v0.3.0/lilt-setup-0.3.0-amd64.exe) | [安装包 .dmg](https://github.com/Amamiya23/Lilt/releases/download/v0.3.0/lilt-0.3.0-amd64.dmg) | [.deb](https://github.com/Amamiya23/Lilt/releases/download/v0.3.0/lilt_0.3.0_amd64.deb) · [.tar.gz](https://github.com/Amamiya23/Lilt/releases/download/v0.3.0/lilt-0.3.0-linux-amd64.tar.gz) |
+| arm64 | [安装包 .exe](https://github.com/Amamiya23/Lilt/releases/download/v0.3.0/lilt-setup-0.3.0-arm64.exe) | [安装包 .dmg](https://github.com/Amamiya23/Lilt/releases/download/v0.3.0/lilt-0.3.0-arm64.dmg) | [.deb](https://github.com/Amamiya23/Lilt/releases/download/v0.3.0/lilt_0.3.0_arm64.deb) · [.tar.gz](https://github.com/Amamiya23/Lilt/releases/download/v0.3.0/lilt-0.3.0-linux-arm64.tar.gz) |
 
 > Linux：Ubuntu / Debian 等支持 deb 的发行版选 `.deb`，其他发行版选 `.tar.gz`。
 
@@ -189,8 +259,8 @@
 
 | 处理器架构 | Windows | macOS | Linux |
 | :--- | :--- | :--- | :--- |
-| amd64 | [安装包 .exe](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.2.2/lilt-setup-0.2.2-amd64.exe) | [安装包 .dmg](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.2.2/lilt-0.2.2-amd64.dmg) | [.deb](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.2.2/lilt_0.2.2_amd64.deb) · [.tar.gz](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.2.2/lilt-0.2.2-linux-amd64.tar.gz) |
-| arm64 | [安装包 .exe](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.2.2/lilt-setup-0.2.2-arm64.exe) | [安装包 .dmg](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.2.2/lilt-0.2.2-arm64.dmg) | [.deb](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.2.2/lilt_0.2.2_arm64.deb) · [.tar.gz](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.2.2/lilt-0.2.2-linux-arm64.tar.gz) |
+| amd64 | [安装包 .exe](https://github.com/Amamiya23/Lilt/releases/download/v0.2.2/lilt-setup-0.2.2-amd64.exe) | [安装包 .dmg](https://github.com/Amamiya23/Lilt/releases/download/v0.2.2/lilt-0.2.2-amd64.dmg) | [.deb](https://github.com/Amamiya23/Lilt/releases/download/v0.2.2/lilt_0.2.2_amd64.deb) · [.tar.gz](https://github.com/Amamiya23/Lilt/releases/download/v0.2.2/lilt-0.2.2-linux-amd64.tar.gz) |
+| arm64 | [安装包 .exe](https://github.com/Amamiya23/Lilt/releases/download/v0.2.2/lilt-setup-0.2.2-arm64.exe) | [安装包 .dmg](https://github.com/Amamiya23/Lilt/releases/download/v0.2.2/lilt-0.2.2-arm64.dmg) | [.deb](https://github.com/Amamiya23/Lilt/releases/download/v0.2.2/lilt_0.2.2_arm64.deb) · [.tar.gz](https://github.com/Amamiya23/Lilt/releases/download/v0.2.2/lilt-0.2.2-linux-arm64.tar.gz) |
 
 > Linux：Ubuntu / Debian 等支持 deb 的发行版选 `.deb`，其他发行版选 `.tar.gz`。
 
@@ -204,8 +274,8 @@
 
 | 处理器架构 | Windows | macOS | Linux |
 | :--- | :--- | :--- | :--- |
-| amd64 | [安装包 .exe](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.2.1/lilt-setup-0.2.1-amd64.exe) | [安装包 .dmg](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.2.1/lilt-0.2.1-amd64.dmg) | [.deb](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.2.1/lilt_0.2.1_amd64.deb) · [.tar.gz](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.2.1/lilt-0.2.1-linux-amd64.tar.gz) |
-| arm64 | [安装包 .exe](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.2.1/lilt-setup-0.2.1-arm64.exe) | [安装包 .dmg](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.2.1/lilt-0.2.1-arm64.dmg) | [.deb](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.2.1/lilt_0.2.1_arm64.deb) · [.tar.gz](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.2.1/lilt-0.2.1-linux-arm64.tar.gz) |
+| amd64 | [安装包 .exe](https://github.com/Amamiya23/Lilt/releases/download/v0.2.1/lilt-setup-0.2.1-amd64.exe) | [安装包 .dmg](https://github.com/Amamiya23/Lilt/releases/download/v0.2.1/lilt-0.2.1-amd64.dmg) | [.deb](https://github.com/Amamiya23/Lilt/releases/download/v0.2.1/lilt_0.2.1_amd64.deb) · [.tar.gz](https://github.com/Amamiya23/Lilt/releases/download/v0.2.1/lilt-0.2.1-linux-amd64.tar.gz) |
+| arm64 | [安装包 .exe](https://github.com/Amamiya23/Lilt/releases/download/v0.2.1/lilt-setup-0.2.1-arm64.exe) | [安装包 .dmg](https://github.com/Amamiya23/Lilt/releases/download/v0.2.1/lilt-0.2.1-arm64.dmg) | [.deb](https://github.com/Amamiya23/Lilt/releases/download/v0.2.1/lilt_0.2.1_arm64.deb) · [.tar.gz](https://github.com/Amamiya23/Lilt/releases/download/v0.2.1/lilt-0.2.1-linux-arm64.tar.gz) |
 
 > Linux：Ubuntu / Debian 等支持 deb 的发行版选 `.deb`，其他发行版选 `.tar.gz`。
 
@@ -220,8 +290,8 @@
 
 | 处理器架构 | Windows | macOS | Linux |
 | :--- | :--- | :--- | :--- |
-| amd64 | [安装包 .exe](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.2.0/lilt-setup-0.2.0-amd64.exe) | [安装包 .dmg](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.2.0/lilt-0.2.0-amd64.dmg) | [.deb](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.2.0/lilt_0.2.0_amd64.deb) · [.tar.gz](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.2.0/lilt-0.2.0-linux-amd64.tar.gz) |
-| arm64 | [安装包 .exe](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.2.0/lilt-setup-0.2.0-arm64.exe) | [安装包 .dmg](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.2.0/lilt-0.2.0-arm64.dmg) | [.deb](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.2.0/lilt_0.2.0_arm64.deb) · [.tar.gz](https://github.com/Amamiya23/mygo-qyin/releases/download/v0.2.0/lilt-0.2.0-linux-arm64.tar.gz) |
+| amd64 | [安装包 .exe](https://github.com/Amamiya23/Lilt/releases/download/v0.2.0/lilt-setup-0.2.0-amd64.exe) | [安装包 .dmg](https://github.com/Amamiya23/Lilt/releases/download/v0.2.0/lilt-0.2.0-amd64.dmg) | [.deb](https://github.com/Amamiya23/Lilt/releases/download/v0.2.0/lilt_0.2.0_amd64.deb) · [.tar.gz](https://github.com/Amamiya23/Lilt/releases/download/v0.2.0/lilt-0.2.0-linux-amd64.tar.gz) |
+| arm64 | [安装包 .exe](https://github.com/Amamiya23/Lilt/releases/download/v0.2.0/lilt-setup-0.2.0-arm64.exe) | [安装包 .dmg](https://github.com/Amamiya23/Lilt/releases/download/v0.2.0/lilt-0.2.0-arm64.dmg) | [.deb](https://github.com/Amamiya23/Lilt/releases/download/v0.2.0/lilt_0.2.0_arm64.deb) · [.tar.gz](https://github.com/Amamiya23/Lilt/releases/download/v0.2.0/lilt-0.2.0-linux-arm64.tar.gz) |
 
 > Linux：Ubuntu / Debian 等支持 deb 的发行版选 `.deb`，其他发行版选 `.tar.gz`。
 

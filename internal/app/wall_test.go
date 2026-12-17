@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"lilt/internal/qqmusic"
@@ -47,6 +48,24 @@ func find(t *testing.T, tt *ui.Tester, s string) ui.Rect {
 	return r
 }
 
+// The open cover wall adds and removes queue entries while playback stays on the same song.
+func TestWallUpdatesWithQueueEdits(t *testing.T) {
+	a, tt := wallApp(t, 4, 0)
+	defer tt.Close()
+	before := find(t, tt, "歌000")
+	a.pl.PlayNext(qqmusic.Track{ID: 20, Name: "Added cover", Duration: 200000})
+	tt.Frame()
+	find(t, tt, "Added cover")
+	a.pl.Remove(1)
+	tt.Frame()
+	if _, found := tt.Find("歌001"); found {
+		t.Fatal("the removed queue entry kept its wall tile")
+	}
+	if a.pl.Current().ID != 1 || a.pl.Playing() || find(t, tt, "歌000") != before {
+		t.Fatal("editing the queue moved the current cover or changed playback")
+	}
+}
+
 // A click on a cover plays its song; a drag that starts on one moves the
 // wall and plays nothing.
 func TestWallPlaysTheCoverClicked(t *testing.T) {
@@ -74,11 +93,12 @@ func TestWallPlaysTheCoverClicked(t *testing.T) {
 func TestWallPlaysTheCoverSwaying(t *testing.T) {
 	a, tt := wallApp(t, 300, 0)
 	a.pl.Hold(0) // playing
+	a.refreshView()
 	for range 8 {
 		tt.Advance(time.Second)
 		tt.Frame()
 		r := find(t, tt, "歌005")
-		sway := r.X - (a.wallState.shown.X + a.wallState.pan.X + 5*wallPitch)
+		sway := r.X - (a.wallState.shown.X + 5*wallPitch)
 		if sway > -12 && sway < 12 {
 			continue
 		}
@@ -86,7 +106,7 @@ func TestWallPlaysTheCoverSwaying(t *testing.T) {
 		if sway > 0 {
 			x = r.X + r.W - 4
 		}
-		tt.ClickAt(x, r.Y+r.H/2)
+		tt.ClickAt(ui.Point{X: x, Y: r.Y + r.H/2})
 		tt.Frame()
 		if got := a.pl.Current().Name; got != "歌005" {
 			t.Fatalf("clicked at its edge, swayed %v, played %s", sway, got)
@@ -122,11 +142,98 @@ func TestWallGlidesAndStops(t *testing.T) {
 func TestWallFollowsTheTrackpad(t *testing.T) {
 	_, tt := wallApp(t, 300, 0)
 	r := find(t, tt, "歌003")
-	tt.Scroll(r.X+r.W/2, r.Y+r.H/2, 180, 60)
+	tt.Scroll(ui.Point{X: r.X + r.W/2, Y: r.Y + r.H/2}, 180, 60)
 	tt.Frame()
 	moved := find(t, tt, "歌003")
 	if dx, dy := moved.X-r.X, moved.Y-r.Y; dx > -170 || dx < -190 || dy > -50 || dy < -70 {
 		t.Errorf("scrolled by (180, 60), the cover moved by (%v, %v)", dx, dy)
+	}
+}
+
+// After scrolling and dragging the wall, pointer moves alone reveal the artist on the cover under the pointer.
+func TestWallHoverFollowsScrolledAndDraggedCovers(t *testing.T) {
+	a, tt := wallApp(t, 300, 0)
+	for i := range a.pl.Queue() {
+		a.pl.Queue()[i].Artists = []qqmusic.Artist{{Name: fmt.Sprintf("Wall artist %03d", i)}}
+	}
+	checkHover := func(i, previous int) {
+		t.Helper()
+		cover := find(t, tt, fmt.Sprintf("歌%03d", i))
+		tt.MoveTo(cover.Center())
+		if caption, ok := tt.Find(fmt.Sprintf("Wall artist %03d", i)); !ok || !cover.Contains(caption.Center()) {
+			t.Fatalf("hovering over cover %d at %v revealed artist at %v (found: %v)", i, cover, caption, ok)
+		}
+		if previous >= 0 {
+			if _, ok := tt.Find(fmt.Sprintf("Wall artist %03d", previous)); ok {
+				t.Fatalf("cover %d still shows its artist after leaving it", previous)
+			}
+		}
+	}
+	tt.Scroll(find(t, tt, "歌003").Center(), 180, 60)
+	checkHover(4, -1)
+	checkHover(5, 4)
+	drag(tt, find(t, tt, "歌005"), -300, 200*time.Millisecond)
+	checkHover(6, 5)
+	checkHover(7, 6)
+	tt.MoveTo(ui.Point{X: 10, Y: 10})
+	if _, ok := tt.Find("Wall artist 007"); ok {
+		t.Fatal("the caption stayed visible after leaving the wall")
+	}
+	if got := a.pl.Current().ID; got != 1 {
+		t.Fatalf("moving over the wall played track %d", got)
+	}
+}
+
+// Both edges of a cover reveal its caption while the wall slides into place.
+func TestWallHoverDuringEntrance(t *testing.T) {
+	a := newTestApp()
+	a.settings = defaultSettings()
+	a.npT = 0.55
+	a.pl.Cue([]qqmusic.Track{{ID: 1, Name: "Current"}, {ID: 2, Name: "Next", Artists: []qqmusic.Artist{{Name: "Next artist"}}}})
+	tt := ui.NewTester(func() { a.wall(220, 920, 400, 72, 112, 72) }, 920, 620)
+	cover := find(t, tt, "Next")
+	for _, y := range []float32{cover.Y + 5, cover.Y + cover.H - 5} {
+		tt.MoveTo(ui.Point{X: 10, Y: cover.Center().Y})
+		tt.MoveTo(ui.Point{X: cover.Center().X, Y: y})
+		if _, ok := tt.Find("Next artist"); !ok {
+			t.Fatalf("hovering at y=%v on the entering cover %v did not reveal its caption", y, cover)
+		}
+	}
+	tt.MoveTo(ui.Point{X: 10, Y: cover.Center().Y})
+	if _, ok := tt.Find("Next artist"); ok {
+		t.Fatal("the caption stayed visible in the empty space beside the short wall")
+	}
+}
+
+// The leading edge of a cover still responds to hover when its row sways past the edge of the wall plane.
+func TestWallHoverOnSwayingCover(t *testing.T) {
+	a := newTestApp()
+	a.settings = defaultSettings()
+	a.npT = 1
+	a.pl.Cue([]qqmusic.Track{{ID: 1, Name: "Current", Artists: []qqmusic.Artist{{Name: "Current artist"}}}, {ID: 2, Name: "Next"}})
+	var c *ui.Context
+	tt := ui.NewTester(func() {
+		c = ui.Current()
+		a.wall(220, 920, 400, 72, 112, 72)
+	}, 920, 620)
+	side, wait := rowSwayTarget(0, c.Now())
+	if side < 0 {
+		wait += wallSwayHalf
+	}
+	// Start playback just after the next leftward swing begins on the tester's clock.
+	tt.Advance(wait + 20*time.Millisecond)
+	a.pl.Hold(0)
+	a.refreshView()
+	tt.Frame()
+	tt.Advance(wallSwayHalf / 2)
+	cover := find(t, tt, "Current")
+	pointer := ui.Point{X: cover.X + 10, Y: cover.Center().Y}
+	if pointer.X >= a.wallState.shown.X {
+		t.Fatalf("the cover did not move past the wall plane before the pointer test: %v", cover)
+	}
+	tt.MoveTo(pointer)
+	if _, ok := tt.Find("Current artist"); !ok {
+		t.Fatal("the leading edge of the swaying cover did not reveal its caption")
 	}
 }
 
@@ -158,7 +265,7 @@ func TestWallFrames(t *testing.T) {
 	}
 	for _, n := range []int{300, 7} {
 		a, tt := wallApp(t, n, min(n-1, 40))
-		colors := []ui.Color{ui.RGB(220, 120, 160), ui.RGB(90, 140, 220), ui.RGB(240, 200, 110), ui.RGB(120, 200, 170), ui.RGB(170, 120, 230)}
+		colors := []style.Color{style.RGB(220, 120, 160), style.RGB(90, 140, 220), style.RGB(240, 200, 110), style.RGB(120, 200, 170), style.RGB(170, 120, 230)}
 		for i := range a.pl.Queue() {
 			url := fmt.Sprintf("art%d", i)
 			a.pl.Queue()[i].Album.PicURL = url
@@ -173,17 +280,17 @@ func TestWallFrames(t *testing.T) {
 		}
 		save(fmt.Sprintf("wall-%d.png", n))
 		// Scrolled up halfway into the frost.
-		tt.Scroll(600, 600, 0, 70)
+		tt.Scroll(ui.Point{X: 600, Y: 600}, 0, 70)
 		tt.Frame()
 		save(fmt.Sprintf("wall-%d-up.png", n))
 	}
 }
 
 // solidBitmap is a cover of col, lighter toward its foot.
-func solidBitmap(col ui.Color) *ui.Bitmap {
+func solidBitmap(col style.Color) *ui.Bitmap {
 	img := image.NewRGBA(image.Rect(0, 0, 32, 32))
 	for y := range 32 {
-		c := col.Mix(ui.RGB(255, 255, 255), float32(y)/64)
+		c := col.Mix(style.RGB(255, 255, 255), float32(y)/64)
 		for x := range 32 {
 			i := img.PixOffset(x, y)
 			img.Pix[i], img.Pix[i+1], img.Pix[i+2], img.Pix[i+3] = c.R, c.G, c.B, 255
@@ -217,15 +324,15 @@ func coverApp(t *testing.T) (*app, *ui.Tester, ui.Rect) {
 // after hold, still.
 func drag(tt *ui.Tester, r ui.Rect, dx float32, hold time.Duration) {
 	x, y := r.X+r.W/2, r.Y+r.H/2
-	tt.Press(x, y)
+	tt.Press(ui.Point{X: x, Y: y}, 0)
 	for i := 1; i <= 6; i++ {
 		tt.Advance(16 * time.Millisecond)
-		tt.Move(x+dx*float32(i)/6, y)
+		tt.MoveTo(ui.Point{X: x + dx*float32(i)/6, Y: y})
 	}
 	if hold > 0 {
 		tt.Advance(hold)
 	}
-	tt.Release(x+dx, y)
+	tt.Release(ui.Point{X: x + dx, Y: y})
 	tt.Advance(time.Second)
 	tt.Frame()
 }
@@ -267,7 +374,7 @@ func TestSwipeCover(t *testing.T) {
 	a, tt, r := coverApp(t)
 	x, y := r.X+r.W/2, r.Y+r.H/2
 	for range 10 {
-		tt.Scroll(x, y, r.W*0.06, 0)
+		tt.Scroll(ui.Point{X: x, Y: y}, r.W*0.06, 0)
 		tt.Advance(16 * time.Millisecond)
 	}
 	tt.Advance(time.Second)

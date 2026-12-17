@@ -19,25 +19,22 @@ type Album struct {
 	PicURL string `json:"picUrl"`
 }
 type Track struct {
-	ID          int64      `json:"id"`
-	MID         string     `json:"mid,omitempty"`
-	MediaMID    string     `json:"mediaMid,omitempty"`
-	Size128     int64      `json:"size128,omitempty"`
-	Size320     int64      `json:"size320,omitempty"`
-	SizeHiRes   int64      `json:"sizeHiRes,omitempty"`
-	SizeFLAC    int64      `json:"sizeFlac,omitempty"`
-	Name        string     `json:"name"`
-	Artists     []Artist   `json:"ar"`
-	Album       Album      `json:"al"`
-	Duration    int64      `json:"dt"`
-	Fee         int        `json:"fee"`
-	Alias       []string   `json:"alia"`
-	Reason      string     `json:"reason"`
-	Privilege   *Privilege `json:"privilege"`
-	ProgramID   int64      `json:"programId,omitempty"`
-	PodcastID   int64      `json:"podcastId,omitempty"`
-	Description string     `json:"description,omitempty"`
-	Volume      *Loudness  `json:"volume,omitempty"`
+	ID        int64      `json:"id"`
+	MID       string     `json:"mid,omitempty"`
+	MediaMID  string     `json:"mediaMid,omitempty"`
+	Size128   int64      `json:"size128,omitempty"`
+	Size320   int64      `json:"size320,omitempty"`
+	SizeHiRes int64      `json:"sizeHiRes,omitempty"`
+	SizeFLAC  int64      `json:"sizeFlac,omitempty"`
+	Name      string     `json:"name"`
+	Artists   []Artist   `json:"ar"`
+	Album     Album      `json:"al"`
+	Duration  int64      `json:"dt"`
+	Fee       int        `json:"fee"`
+	Alias     []string   `json:"alia"`
+	Reason    string     `json:"reason"`
+	Privilege *Privilege `json:"privilege"`
+	Volume    *Loudness  `json:"volume,omitempty"`
 	// NeedsDetails keeps a sparse search result from supplying an incomplete
 	// playback filename, including after restoring a saved queue.
 	NeedsDetails bool `json:"needsDetails,omitempty"`
@@ -62,6 +59,12 @@ type Privilege struct {
 }
 
 func (t *Track) ArtistNames() string {
+	switch len(t.Artists) {
+	case 0:
+		return ""
+	case 1:
+		return t.Artists[0].Name
+	}
 	names := make([]string, len(t.Artists))
 	for i, a := range t.Artists {
 		names[i] = a.Name
@@ -77,12 +80,6 @@ func (t *Track) URL() string {
 		return "https://y.qq.com/n/ryqq/songDetail/" + t.MID
 	}
 	return "https://y.qq.com/n/ryqq/songDetail/" + strconv.FormatInt(t.ID, 10)
-}
-func (t *Track) Thread() string {
-	if t.ProgramID > 0 {
-		return "A_DJ_1_" + strconv.FormatInt(t.ProgramID, 10)
-	}
-	return strconv.FormatInt(t.ID, 10)
 }
 
 type Playlist struct {
@@ -173,34 +170,49 @@ func Lossless(level string) bool { return level == "lossless" || level == "hires
 type SearchType int
 
 const (
-	SearchSongs    SearchType = 1
-	SearchAlbums   SearchType = 10
-	SearchArtists  SearchType = 100
-	SearchUsers    SearchType = 1002
-	SearchPodcasts SearchType = 1009
+	SearchSongs     SearchType = 1
+	SearchAlbums    SearchType = 10
+	SearchArtists   SearchType = 100
+	SearchPlaylists SearchType = 1000
+	SearchUsers     SearchType = 1002
 )
 
 type SearchResult struct {
-	Songs    []Track
-	Albums   []AlbumProfile
-	Artists  []ArtistProfile
-	Users    []User
-	Podcasts []Podcast
-	Total    int
-	Source   SearchSource
+	Songs     []Track
+	Albums    []AlbumProfile
+	Artists   []ArtistProfile
+	Playlists []Playlist
+	Users     []User
+	Total     int
+	Source    SearchSource
 	// NextOffset follows the upstream page boundary after decoding filters.
 	NextOffset int
+	// NextPage is non-zero when upstream signals pagination via page numbers
+	// instead of a reliable Total (e.g. playlist search: >0 more, -1 end).
+	NextPage int
 }
 
 func (r *SearchResult) Len() int {
-	return len(r.Songs) + len(r.Albums) + len(r.Artists) + len(r.Users) + len(r.Podcasts)
+	return len(r.Songs) + len(r.Albums) + len(r.Artists) + len(r.Playlists) + len(r.Users)
 }
 func (r *SearchResult) Append(n SearchResult) {
 	r.Songs = append(r.Songs, n.Songs...)
 	r.Albums = append(r.Albums, n.Albums...)
 	r.Artists = append(r.Artists, n.Artists...)
+	if len(n.Playlists) > 0 {
+		seen := make(map[int64]bool, len(r.Playlists))
+		for _, pl := range r.Playlists {
+			seen[pl.ID] = true
+		}
+		for _, pl := range n.Playlists {
+			if pl.ID <= 0 || seen[pl.ID] {
+				continue
+			}
+			seen[pl.ID] = true
+			r.Playlists = append(r.Playlists, pl)
+		}
+	}
 	r.Users = append(r.Users, n.Users...)
-	r.Podcasts = append(r.Podcasts, n.Podcasts...)
 	r.Total = n.Total
 	if n.Source != SearchAuto {
 		r.Source = n.Source
@@ -208,6 +220,19 @@ func (r *SearchResult) Append(n SearchResult) {
 	if n.NextOffset > 0 {
 		r.NextOffset = n.NextOffset
 	}
+	if n.NextPage != 0 {
+		r.NextPage = n.NextPage
+	}
+}
+
+type HotSearchItem struct {
+	Query       string
+	Title       string
+	Description string
+	CoverURL    string
+	DirectID    int64
+	Score       int64
+	Kind        int
 }
 
 type Suggestions struct {

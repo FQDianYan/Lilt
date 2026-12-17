@@ -5,6 +5,7 @@ import (
 	"sync"
 	"time"
 
+	mygostyle "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/shader"
 
@@ -12,8 +13,8 @@ import (
 )
 
 // Now Playing paints the softened cover through a frosted glass treatment.
-// It caches the result at the window's pixel resolution. Dither and grain
-// are applied before the canvas rounds the colors to eight bits.
+// It caches the result at native physical pixel resolution so triangular dither
+// and 1px grain stay 1:1 with the display before the canvas rounds to 8 bits.
 //
 // The experimental fog makes it alive, as NetEase's mobile
 // player's is: fog of the cover's color, billowing as it rises slowly
@@ -23,8 +24,8 @@ import (
 // the CPU paints it still. Paused, the fog glides to a stop, and the
 // canvas stays as it is.
 //
-// Another song's backdrop fades in over the last one's, which stays as it
-// was, in a canvas of its own, until it is gone.
+// Another song's backdrop fades in from the backdrops still on screen.
+// Each outgoing song keeps its own canvas until it has faded away.
 
 // The difference of two interleaved gradient noise samples gives triangular
 // dither centered on zero, with a peak of one 8-bit code value in either direction.
@@ -97,11 +98,26 @@ func coverAt(p vec2, size vec2) vec3 {
 	return image0Sample(clamp((p + vec2(0.5))*size, vec2(0.5), size - vec2(0.5))).rgb
 }
 
-func glow(p vec2, size vec2, t float, phase float) vec3 {
+func glow(p vec2, t float, phase float) float {
 	center := vec2(0.35*sin(0.36*t + phase), 0.28*sin(0.29*t + 2.0*phase))
 	d := (p - center) / vec2(0.33, 0.39)
-	color := coverAt(rotate(vec2(0.32, 0), phase + 0.22*t), size)
-	return color * (0.55 * exp(-dot(d, d)))
+	return exp(-dot(d, d))
+}
+
+// Rodrigues rotation around the neutral (1, 1, 1) axis leaves grays unchanged.
+func rotateHue(c vec3, angle float) vec3 {
+	gray := vec3(dot(c, vec3(1.0 / 3.0)))
+	return gray + (c - gray)*cos(angle) + (c.yzx - c.zxy)*(0.5773502692*sin(angle))
+}
+
+// Scale all chroma channels together to keep the hue and luma inside the gamut.
+func fitChroma(mid vec3, delta vec3, vivid float) vec3 {
+	floorColor := max(Base*0.50, mid*0.38) * vivid
+	ceilColor := mix(vec3(1.0), vec3(0.88), vivid)
+	down := (mid - floorColor) / max(-delta, vec3(0.0001))
+	up := (ceilColor - mid) / max(delta, vec3(0.0001))
+	k := min(down, up)
+	return mid + min(1.0, min(k.r, min(k.g, k.b)))*delta
 }
 
 func Fragment(dst vec4, pos vec2) vec4 {
@@ -113,15 +129,42 @@ func Fragment(dst vec4, pos vec2) vec4 {
 		p := uv - vec2(0.5)
 		warp := 0.09 * vec2(sin(4.0*p.y + 0.34*t), cos(4.0*p.x - 0.31*t))
 		base := coverAt(rotate(0.91*p + warp, 0.23*t), size)
+		a := glow(p, t, 0.3)
+		b := glow(p, t, 2.4)
+		d := glow(p, t, 4.5)
+		poolWeight := a + b + d
+		lumField := 1.0 - (1.0-a)*(1.0-b)*(1.0-d)
+		sweep := 0.22*t
+		warm := coverAt(rotate(vec2(0.32, 0), 0.3 + sweep), size)
+		anchor := coverAt(rotate(vec2(0.32, 0), 2.4 + sweep), size)
+		cool := coverAt(rotate(vec2(0.32, 0), 4.5 + sweep), size)
 		// Screen the moving lights over the cover before compressing highlights.
-		a := glow(p, size, t, 0.3)
-		b := glow(p, size, t, 2.4)
-		d := glow(p, size, t, 4.5)
 		one := vec3(1)
-		cover := one - (one-base)*(one-a)*(one-b)*(one-d)
-		luma := dot(cover, vec3(0.2126, 0.7152, 0.0722))
+		cover := one - (one-base)*(one-0.55*a*warm)*(one-0.55*b*anchor)*(one-0.55*d*cool)
+
+		lumaWeights := vec3(0.2126, 0.7152, 0.0722)
+		luma := dot(cover, lumaWeights)
+		delta := cover - vec3(luma)
+		maxC := max(cover.r, max(cover.g, cover.b))
+		minC := min(cover.r, min(cover.g, cover.b))
+		chroma := maxC - minC
+		sat := chroma / max(maxC, 0.001)
+		// Soft-knee detector: leaves normal covers identical to the original and engages smoothly on vivid neon areas.
+		vivid := smoothstep(0.34, 0.88, chroma) * smoothstep(0.38, 0.85, sat)
+		green := max(cover.g - max(0.65*cover.r, 0.85*cover.b), 0.0)
+		yellow := max(min(cover.r, cover.g) - cover.b, 0.0)
+		harsh := (0.65*green + 0.50*yellow) * vivid
+		// Restrain glare and sculpt light pools only where vivid colors would otherwise look harsh or flat.
+		glare := vivid * smoothstep(0.25, 0.85, luma)
+		restraint := 1.0 - 0.24*glare - 0.14*harsh*luma
+		shadow := (1.0 - lumField) * (1.0 - luma*luma*(1.0 - 0.65*vivid))
 		tone := 0.44 * luma * (1.45 - 0.45*luma)
-		c = Base + vec3(tone) + 0.88*(cover - vec3(luma))
+		tone *= restraint * (1.0 - 0.42*vivid*shadow)
+		gain := 0.88 / (1.0 + 1.50*vivid + 1.05*harsh)
+		angle := vivid * mix(-0.15, (0.18*a - 0.23*d) / max(poolWeight, 0.001), lumField)
+		delta = rotateHue(delta, angle)
+		delta -= vec3(dot(delta, lumaWeights))
+		c = fitChroma(Base + vec3(tone), gain*delta, vivid)
 	}
 	c = mix(c, Shade.rgb, Shade.a * smoothstep(0.62, 1.0, uv.y))
 	c = mix(c, Shade.rgb, 0.06 * smoothstep(0.25, 0.75, length(uv - vec2(0.5))))
@@ -211,51 +254,177 @@ const backdropFrame = time.Second / 30
 // backdropFade is how long another song's backdrop takes to fade in.
 const backdropFade = 700 * time.Millisecond
 
+// Two outgoing canvases preserve an interrupted fade while bounding rapid skips.
+const maxBackdropTrails = 2
+
+type backdropTrail struct {
+	canvas *ui.Canvas
+	fadeAt time.Time
+}
+
+func (trail backdropTrail) remaining(now time.Time) float32 {
+	k := 1 - clamp01(float32(now.Sub(trail.fadeAt))/float32(backdropFade))
+	return k * k * k
+}
+
 // backdropCache is the backdrop as last painted, and where the fog's
 // drift and its pulse are.
 type backdropCache struct {
+	canvas   *ui.Canvas
+	before   *ui.Canvas // the most recently retired canvas, while it fades
+	trails   []backdropTrail
+	art      *artwork
+	tint     mygostyle.Color
+	style    string
+	at       time.Time // when it was painted
+	drift    float64   // the clouds' time, in seconds, which stops on pause
+	speed    float64   // how fast drift goes: 1 playing, 0 paused
+	level    barState
+	last     time.Time
+	uniforms map[string]any
+}
+
+func (bd *backdropCache) clearFade() {
+	bd.before, bd.trails = nil, nil
+}
+
+// release drops cached backdrop canvases when Now Playing is no longer shown.
+func (bd *backdropCache) release() {
+	bd.canvas = nil
+	bd.art = nil
+	bd.clearFade()
+}
+
+func (bd *backdropCache) pruneFade(now time.Time) {
+	if len(bd.trails) == 0 {
+		return
+	}
+	if bd.trails[len(bd.trails)-1].remaining(now) == 0 {
+		bd.clearFade()
+		return
+	}
+	expired := 0
+	for bd.trails[expired].remaining(now) == 0 {
+		expired++
+	}
+	if expired > 0 {
+		kept := copy(bd.trails, bd.trails[expired:])
+		clear(bd.trails[kept:])
+		bd.trails = bd.trails[:kept]
+	}
+}
+
+func (bd *backdropCache) startFade(now time.Time) {
+	trail := backdropTrail{canvas: bd.canvas, fadeAt: now}
+	if len(bd.trails) == maxBackdropTrails {
+		copy(bd.trails, bd.trails[1:])
+		bd.trails[len(bd.trails)-1] = trail
+	} else {
+		bd.trails = append(bd.trails, trail)
+	}
+	bd.canvas, bd.before = nil, trail.canvas
+}
+
+type backdropLayer struct {
 	canvas *ui.Canvas
-	before *ui.Canvas // the song before's, fading out over it
-	fadeAt time.Time  // when it began to
-	art    *artwork
-	tint   ui.Color
-	style  string
-	at     time.Time // when it was painted
-	drift  float64   // the clouds' time, in seconds, which stops on pause
-	speed  float64   // how fast drift goes: 1 playing, 0 paused
-	level  barState
-	last   time.Time
+	weight float32
+}
+
+func (bd *backdropCache) layers(now time.Time) [maxBackdropTrails + 1]backdropLayer {
+	var layers [maxBackdropTrails + 1]backdropLayer
+	canvas, weight := bd.canvas, float32(1)
+	for i := range bd.trails {
+		// Each fade gives its outgoing canvases a share of the remaining weight.
+		previous := bd.trails[len(bd.trails)-1-i]
+		remain := previous.remaining(now)
+		layers[i] = backdropLayer{canvas, weight * (1 - remain)}
+		canvas, weight = previous.canvas, weight*remain
+	}
+	layers[len(bd.trails)] = backdropLayer{canvas, weight}
+	return layers
+}
+
+// Paint the weighted backdrop over the destination at the strip's opacity.
+func paintBackdropLayers(p *ui.Painter, layers []backdropLayer, src, dst ui.Rect, opacity float32) {
+	acc := 1 - opacity
+	for _, layer := range layers {
+		weight := opacity * layer.weight
+		if weight <= 0 {
+			continue
+		}
+		// Source-over attenuates earlier draws. Divide by the total weight
+		// painted so far to leave each draw with its intended final share.
+		acc += weight
+		alpha := min(1, weight/acc)
+		p.ImageRegion(layer.canvas.Bitmap(), src, dst, ui.ImageOptions{Tint: white.Alpha(alpha)})
+	}
+}
+
+func backdropCanvasSize(r ui.Rect, scale float32, mode string, gpu bool) (int, int) {
+	if mode == backdropFog {
+		div := float32(8)
+		if gpu {
+			div = 2
+		}
+		return int(r.W/div) + 1, int(r.H/div) + 1
+	}
+	w := int(math.Ceil(float64(r.W * scale)))
+	h := int(math.Ceil(float64(r.H * scale)))
+	return max(1, w), max(1, h)
 }
 
 // backdrop paints the selected backdrop behind Now Playing.
-func (a *app) backdrop(c *ui.Context, art *artwork, tint ui.Color) {
+func (a *app) backdrop(art *artwork, tint mygostyle.Color) {
+	a.backdropWithOpacity(art, tint, nil)
+}
+
+func (a *app) backdropWithOpacity(art *artwork, tint mygostyle.Color, opacity *ui.Memo[float32]) {
+	c := ui.Current()
 	pl := a.pl
-	style, still := a.settings.backdropStyle(), c.Preferences().ReduceMotion
-	ui.Box(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).PassThrough().Draw(func(p *ui.Painter, r ui.Rect) {
-		gpu := p.Accelerated()
-		scale := p.Scale()
-		cw := max(1, int(math.Ceil(float64(r.W*scale))))
-		ch := max(1, int(math.Ceil(float64(r.H*scale))))
-		if style == backdropFog {
-			div := float32(8)
-			if gpu {
-				div = 2
-			}
-			cw, ch = int(r.W/div)+1, int(r.H/div)+1
+	el := ui.Box().Style(fullPlaybackLayer()).PassThrough(true)
+	settings := ui.NewMemo(func() struct {
+		style          string
+		still, playing bool
+	} {
+		a.viewRevision()
+		return struct {
+			style          string
+			still, playing bool
+		}{a.settings.backdropStyle(), c.Preferences().ReduceMotion, pl.Playing()}
+	})
+	ui.Effect(func() {
+		settings.Get()
+		if opacity != nil {
+			opacity.Get()
 		}
+		el.Repaint()
+	})
+	el.Draw(func(p *ui.Painter, r ui.Rect) {
+		alpha := float32(1)
+		if opacity != nil {
+			alpha = opacity.Peek()
+			if alpha <= 0 {
+				return
+			}
+		}
+		prefs := settings.Peek()
+		style, still := prefs.style, prefs.still
+		gpu := p.Accelerated()
+		cw, ch := backdropCanvasSize(r, p.Scale(), style, gpu)
 		bd := &a.backdropCache
 		if bd.style != style {
 			*bd = backdropCache{style: style}
 		}
 		if bd.canvas != nil {
 			if w, h := bd.canvas.Size(); w != cw || h != ch {
-				bd.canvas, bd.before = nil, nil
+				bd.canvas = nil
+				bd.clearFade()
 			}
 		}
 		now := p.Now()
+		bd.pruneFade(now)
 		if bd.canvas != nil && (bd.art != art || bd.tint != tint) {
-			// Another song: the last one's stays as it was, fading out.
-			bd.canvas, bd.before, bd.fadeAt = bd.before, bd.canvas, now
+			bd.startFade(now)
 		}
 		moved := false
 		moving := gpu && !still
@@ -267,36 +436,33 @@ func (a *app) backdrop(c *ui.Context, art *artwork, tint ui.Color) {
 			moved = bd.stepFlow(now, pl.Playing(), moving && art != nil && art.backdrop != nil)
 		}
 		due := now.Sub(bd.at) >= backdropFrame-2*time.Millisecond
-		if bd.canvas == nil || bd.art != art || bd.tint != tint || moved && due {
+		if bd.canvas == nil || moved && due {
 			if bd.canvas == nil {
 				bd.canvas = ui.NewCanvas(cw, ch)
 			}
 			bd.art, bd.tint, bd.at = art, tint, now
 			bd.canvas.Draw(p, func(cp *ui.Painter) {
 				box := ui.Rect{W: float32(cw), H: float32(ch)}
+				if bd.uniforms == nil {
+					bd.uniforms = make(map[string]any, 6)
+				}
 				switch style {
 				case backdropFog:
-					drawFog(cp, box, tint, float32(bd.drift), bd.level.group(0, 6))
+					drawFogInto(cp, box, tint, float32(bd.drift), bd.level.group(0, 6), bd.uniforms)
 				case backdropFlow:
-					drawFlow(cp, box, art, tint, float32(bd.drift))
+					drawFlowInto(cp, box, art, tint, float32(bd.drift), bd.uniforms)
 				default:
 					drawBackdrop(cp, box, art, tint)
 				}
 			})
 		}
-		p.Image(bd.canvas.Bitmap(), r, ui.FillBox)
-		if bd.before != nil {
-			if k := float32(now.Sub(bd.fadeAt)) / float32(backdropFade); k < 1 {
-				// Eased out, as it fades.
-				k = 1 - (1-k)*(1-k)*(1-k)
-				p.ImageRegion(bd.before.Bitmap(), ui.Rect{}, r, ui.ImageOptions{Tint: white.Alpha(1 - k)})
-				p.AnimationFrame()
-			} else {
-				bd.before = nil
-			}
+		layers := bd.layers(now)
+		paintBackdropLayers(p, layers[:len(bd.trails)+1], ui.Rect{}, r, alpha)
+		if len(bd.trails) > 0 {
+			p.RepaintNext()
 		}
 		if moved {
-			p.After(backdropFrame)
+			p.RepaintAfter(backdropFrame)
 		}
 	})
 }
@@ -338,7 +504,7 @@ func (bd *backdropCache) stepDrift(now time.Time, playing bool) {
 }
 
 // drawBackdrop paints the still backdrop in r.
-func drawBackdrop(p *ui.Painter, r ui.Rect, art *artwork, tint ui.Color) {
+func drawBackdrop(p *ui.Painter, r ui.Rect, art *artwork, tint mygostyle.Color) {
 	top, foot := backdropColors(tint)
 	var blurred *ui.Bitmap
 	var cover ui.Rect
@@ -357,17 +523,25 @@ func drawBackdrop(p *ui.Painter, r ui.Rect, art *artwork, tint ui.Color) {
 }
 
 // drawFlow paints the overlapping cover colors at drift seconds.
-func drawFlow(p *ui.Painter, r ui.Rect, art *artwork, tint ui.Color, drift float32) {
+func drawFlow(p *ui.Painter, r ui.Rect, art *artwork, tint mygostyle.Color, drift float32) {
+	drawFlowInto(p, r, art, tint, drift, make(map[string]any, 5))
+}
+
+func drawFlowInto(p *ui.Painter, r ui.Rect, art *artwork, tint mygostyle.Color, drift float32, uniforms map[string]any) {
 	top, foot := backdropColors(tint)
 	var blurred *ui.Bitmap
 	if art != nil {
 		blurred = art.backdrop
 	}
+	clear(uniforms)
+	uniforms["Time"] = drift
+	uniforms["Top"] = top
+	uniforms["Foot"] = foot
+	uniforms["Shade"] = radixInk.Alpha(0.22)
+	uniforms["Base"] = radixGray(true, 2)
 	flowShader().Draw(p, r, shader.Options{
-		Uniforms: map[string]any{
-			"Time": drift, "Top": top, "Foot": foot, "Shade": radixInk.Alpha(0.22), "Base": radixGray(true, 2),
-		},
-		Images: [4]*ui.Bitmap{blurred},
+		Uniforms: uniforms,
+		Images:   [4]*ui.Bitmap{blurred},
 	})
 }
 
@@ -381,7 +555,7 @@ func coverRect(r ui.Rect, w, h float32) ui.Rect {
 // for a cover of tint: its hue, deep and rich, at the same depth whatever
 // the cover, so that white reads over it, as NetEase's player paints it.
 // A gray cover stays gray.
-func backdropColors(tint ui.Color) (top, foot ui.Color) {
+func backdropColors(tint mygostyle.Color) (top, foot mygostyle.Color) {
 	h, s, _ := hsv(float64(tint.R)/255, float64(tint.G)/255, float64(tint.B)/255)
 	if s > 0.12 {
 		s = min(max(s*1.3, 0.45), 0.66)
@@ -390,17 +564,24 @@ func backdropColors(tint ui.Color) (top, foot ui.Color) {
 }
 
 // drawFog paints the fog of tint in r at drift seconds, lit by bass.
-func drawFog(p *ui.Painter, r ui.Rect, tint ui.Color, drift, bass float32) {
+func drawFog(p *ui.Painter, r ui.Rect, tint mygostyle.Color, drift, bass float32) {
+	drawFogInto(p, r, tint, drift, bass, make(map[string]any, 4))
+}
+
+func drawFogInto(p *ui.Painter, r ui.Rect, tint mygostyle.Color, drift, bass float32, uniforms map[string]any) {
 	deep, fog := fogColors(tint)
-	fogShader().Draw(p, r, shader.Options{Uniforms: map[string]any{
-		"Time": drift, "Bass": min(bass, 1), "Deep": deep, "Fog": fog,
-	}})
+	clear(uniforms)
+	uniforms["Time"] = drift
+	uniforms["Bass"] = min(bass, 1)
+	uniforms["Deep"] = deep
+	uniforms["Fog"] = fog
+	fogShader().Draw(p, r, shader.Options{Uniforms: uniforms})
 }
 
 // fogColors returns the deep shade behind the fog and the fog's own for a
 // cover of tint: its hue, rich, at the same depths whatever the cover, so
 // that white reads over them. A gray cover stays gray.
-func fogColors(tint ui.Color) (deep, fog ui.Color) {
+func fogColors(tint mygostyle.Color) (deep, fog mygostyle.Color) {
 	h, s, _ := hsv(float64(tint.R)/255, float64(tint.G)/255, float64(tint.B)/255)
 	if s > 0.12 {
 		s = min(max(s*1.3, 0.6), 0.85)
@@ -409,7 +590,7 @@ func fogColors(tint ui.Color) (deep, fog ui.Color) {
 }
 
 // hsvColor is the color of hue h (degrees), saturation s and value v.
-func hsvColor(h, s, v float64) ui.Color {
+func hsvColor(h, s, v float64) mygostyle.Color {
 	c := v * s
 	x := c * (1 - math.Abs(math.Mod(h/60, 2)-1))
 	var r, g, b float64
@@ -428,7 +609,18 @@ func hsvColor(h, s, v float64) ui.Color {
 		r, b = c, x
 	}
 	m := v - c
-	return ui.RGB(uint8((r+m)*255+0.5), uint8((g+m)*255+0.5), uint8((b+m)*255+0.5))
+	return mygostyle.RGB(uint8((r+m)*255+0.5), uint8((g+m)*255+0.5), uint8((b+m)*255+0.5))
+}
+
+// followBackdrop repaints el whenever Now Playing replaces its backdrop
+// canvas on a song, artwork, style, or window size change.
+func (a *app) followBackdrop(el ui.Element) ui.Element {
+	np := a.npReadState()
+	ui.Effect(func() {
+		np.backdrop.Get()
+		el.Repaint()
+	})
+	return el
 }
 
 // backdropOver paints the backdrop again over band, a strip of win, the
@@ -443,13 +635,7 @@ func (a *app) backdropOver(p *ui.Painter, win, band ui.Rect, alpha func(t float3
 	}
 	cw, ch := bd.canvas.Size()
 	sx, sy := float32(cw)/win.W, float32(ch)/win.H
-	// Its song's fading in over the song before's, as the backdrop.
-	before := float32(0)
-	if bd.before != nil {
-		if k := float32(p.Now().Sub(bd.fadeAt)) / float32(backdropFade); k < 1 {
-			before = (1 - k) * (1 - k) * (1 - k)
-		}
-	}
+	layers := bd.layers(p.Now())
 	const strip = 2
 	for y := float32(0); y < band.H; y += strip {
 		o := alpha((y + strip/2) / band.H)
@@ -458,9 +644,9 @@ func (a *app) backdropOver(p *ui.Painter, win, band ui.Rect, alpha func(t float3
 		}
 		dst := ui.Rect{X: band.X, Y: band.Y + y, W: band.W, H: min(strip, band.H-y)}
 		src := ui.Rect{X: (dst.X - win.X) * sx, Y: (dst.Y - win.Y) * sy, W: dst.W * sx, H: dst.H * sy}
-		p.ImageRegion(bd.canvas.Bitmap(), src, dst, ui.ImageOptions{Tint: white.Alpha(o)})
-		if before > 0 {
-			p.ImageRegion(bd.before.Bitmap(), src, dst, ui.ImageOptions{Tint: white.Alpha(o * before)})
-		}
+		paintBackdropLayers(p, layers[:len(bd.trails)+1], src, dst, o)
+	}
+	if len(bd.trails) > 0 {
+		p.RepaintNext()
 	}
 }

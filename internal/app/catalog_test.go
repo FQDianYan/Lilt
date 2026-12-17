@@ -7,6 +7,7 @@ import (
 	"image/png"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"testing"
 	"time"
@@ -26,12 +27,16 @@ type searchRequest struct {
 // fakeSearch replaces searching NetEase with one that reports what it was
 // asked, and finds nothing, which lands nowhere without a window.
 func fakeSearch(t *testing.T) chan searchRequest {
+	oldSuggest, oldHot := searchSuggest, searchHot
+	searchSuggest = func(context.Context, string) (qqmusic.Suggestions, error) { return qqmusic.Suggestions{}, nil }
+	searchHot = func(context.Context) ([]qqmusic.HotSearchItem, error) { return nil, nil }
+	t.Cleanup(func() { searchSuggest, searchHot = oldSuggest, oldHot })
 	asked := make(chan searchRequest, 8)
-	searchResults = func(q string, kind qqmusic.SearchType, _, offset int) (qqmusic.SearchResult, error) {
+	searchResults = func(_ context.Context, q string, kind qqmusic.SearchType, _, offset int, _ qqmusic.SearchSource) (qqmusic.SearchResult, error) {
 		asked <- searchRequest{q, kind, offset}
 		return qqmusic.SearchResult{}, errors.New("offline")
 	}
-	t.Cleanup(func() { searchResults = qqmusic.SearchPage })
+	t.Cleanup(func() { searchResults = qqmusic.SearchPageContext })
 	return asked
 }
 
@@ -46,8 +51,382 @@ func wait[T any](t *testing.T, ch chan T, what string) T {
 	}
 }
 
-// Enter searches songs for the query typed; a tab searches it for another
-// kind, which the next search keeps, and back leaves the search.
+// Returning to songs restores the scrolled list without adding tab changes to Back.
+func TestSearchTabScroll(t *testing.T) {
+	a := catalogApp()
+	r := route{page: pageSearch, query: "MyGO", kind: qqmusic.SearchSongs}
+	d := a.searches[r]
+	for i := range 55 {
+		d.res.Songs = append(d.res.Songs, qqmusic.Track{ID: int64(100 + i), Name: fmt.Sprint(i)})
+	}
+	a.switchRoot(r)
+	tt := ui.NewTester(a.view, 1200, 800)
+	defer tt.Close()
+	tt.Frame()
+	tt.Wheel(ui.Point{X: 600, Y: 410}, 0, 640, false, 0)
+	tt.Advance(time.Second)
+	y := a.pageState().tracks.scrollState().Y()
+	if y <= 0 {
+		t.Fatal("songs did not scroll")
+	}
+	for _, label := range []string{"歌手", "单曲"} {
+		if err := tt.Click(label); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+	}
+	if got := a.pageState().tracks.scrollState().Y(); got != y || len(a.history) != 0 {
+		t.Fatalf("scroll %v -> %v, history %v", y, got, a.history)
+	}
+}
+
+// Back restores a scrolled result grid, while sidebar and Find visits reuse results at the top.
+func TestSearchRootNavigation(t *testing.T) {
+	a := catalogApp()
+	r := route{page: pageSearch, query: "MyGO", kind: qqmusic.SearchPlaylists}
+	d := a.searches[r]
+	var names []string
+	for i := range 50 {
+		pl := qqmusic.Playlist{ID: int64(600 + i), Name: fmt.Sprintf("搜索结果%02d", i)}
+		names = append(names, pl.Name)
+		a.playlists[pl.ID] = &pl
+		d.res.Playlists = append(d.res.Playlists, pl)
+	}
+	a.switchRoot(r)
+	tt := ui.NewTester(a.view, 1200, 800)
+	defer tt.Close()
+	tt.Frame()
+	tt.Scroll(ui.Point{X: 800, Y: 500}, 0, 720)
+	tt.Frame()
+	name, at := visibleNavigationItem(t, tt, names)
+	if !a.topEdge() {
+		t.Fatal("results did not scroll")
+	}
+	clickNavigation(t, tt, name)
+	if !tt.Checked("搜索") || a.route.page != pagePlaylist {
+		t.Fatalf("result opened %+v", a.route)
+	}
+	clickNavigation(t, tt, "返回")
+	assertNavigationPosition(t, tt, name, at)
+	clickNavigation(t, tt, "排行榜")
+	clickNavigation(t, tt, "搜索")
+	assertRoot := func() {
+		t.Helper()
+		if _, back := tt.Find("返回"); back || a.route != r || a.query != r.query || a.searches[r] != d || a.topEdge() {
+			t.Fatalf("Search did not reopen at the top: %+v, history %v", a.route, a.history)
+		}
+	}
+	assertRoot()
+	a.open(route{page: pageAlbum, id: 8})
+	tt.Frame()
+	tt.Key(ui.Cmd, ui.KeyF)
+	tt.Frame()
+	assertRoot()
+	tt.Type("新")
+	if a.query != "新" {
+		t.Fatalf("Find did not select the previous query: %q", a.query)
+	}
+}
+
+// The English search menu should use Chinese commands and submit the text restored by Undo.
+func TestSearchEditMenu(t *testing.T) {
+	asked := fakeSearch(t)
+	a := newTestApp()
+	tt := ui.NewTester(a.view, 1200, 800)
+	defer tt.Close()
+	tt.SetLocale(appLanguage)
+	tt.SetDark(true)
+	tt.SetSystemMenus(true)
+	tt.SetClipboard("春日影")
+	tt.Key(ui.Cmd, ui.KeyF)
+	tt.Frame()
+	choose := func(label string) {
+		t.Helper()
+		if err := tt.RightClick("搜索输入框"); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+		if err := tt.Click(label); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+	}
+	choose("粘贴")
+	if a.query != "春日影" || !a.searchBox.Focused() {
+		t.Fatalf("paste left query %q, focus %v", a.query, a.searchBox.Focused())
+	}
+	choose("全选")
+	tt.SetClipboard("")
+	choose("剪切")
+	if a.query != "" || tt.Clipboard() != "春日影" {
+		t.Fatalf("cut left query %q, clipboard %q", a.query, tt.Clipboard())
+	}
+	// MyGo includes Undo in the text field's context menu only on Windows.
+	if runtime.GOOS == "windows" {
+		choose("撤销")
+	} else {
+		tt.Key(ui.Cmd, ui.KeyZ)
+		tt.Frame()
+	}
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	if a.route.query != "春日影" {
+		t.Fatalf("submitted %q after undo", a.route.query)
+	}
+	wait(t, asked, "songs")
+}
+
+// Find replaces the query, Escape dismisses suggestions before reverting, and clear returns to history.
+func TestSearchEditing(t *testing.T) {
+	asked := fakeSearch(t)
+	a := newTestApp()
+	a.settings = defaultSettings()
+	tt := ui.NewTester(a.view, 1200, 800)
+	defer tt.Close()
+	tt.Frame()
+	tt.Key(ui.Cmd, ui.KeyF)
+	tt.Frame()
+	tt.Type("春日影")
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	wait(t, asked, "songs")
+	if a.searchBox.Focused() || a.route.query != "春日影" {
+		t.Fatalf("submit left focus or wrong query: %+v", a.route)
+	}
+	tt.Key(ui.Cmd, ui.KeyF)
+	tt.Frame()
+	tt.Type("迷星叫")
+	tt.Frame()
+	if a.query != "迷星叫" {
+		t.Fatalf("Find did not replace query: %q", a.query)
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if a.query != "迷星叫" || !a.searchBox.Focused() || a.suggestions.query != "" {
+		t.Fatal("first Escape should only close suggestions")
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if a.query != "春日影" || a.searchBox.Focused() {
+		t.Fatal("draft was not canceled")
+	}
+	if err := tt.Click("清除搜索"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if a.route.query != "" || a.query != "" || len(a.history) != 0 {
+		t.Fatal("clear kept the query")
+	}
+	if err := tt.Click("清空搜索历史"); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.settings.SearchHistory) != 0 {
+		t.Fatal("history was not cleared")
+	}
+}
+
+// Deleting the query and pressing Enter used to leave the old results without a clear button.
+func TestSearchEmptySubmission(t *testing.T) {
+	a := catalogApp()
+	a.settings.SearchHistory = []string{"MyGO"}
+	a.switchRoot(route{page: pageSearch, query: "MyGO", kind: qqmusic.SearchSongs})
+	tt := ui.NewTester(a.view, 1200, 800)
+	defer tt.Close()
+	tt.Frame()
+	tt.Key(ui.Cmd, ui.KeyF)
+	tt.Frame()
+	tt.Key(0, ui.KeyBackspace)
+	tt.Frame()
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	if a.route != (route{page: pageSearch}) || a.searched != a.route || !a.searchBox.Focused() || !slices.Equal(a.settings.SearchHistory, []string{"MyGO"}) {
+		t.Fatalf("empty submission left route %+v, history %v", a.route, a.settings.SearchHistory)
+	}
+}
+
+// A slow album reply used to replace the queue after a newer song had already been selected.
+func TestSearchPlayEntityOrder(t *testing.T) {
+	old := albumDetail
+	defer func() { albumDetail = old }()
+	albumDetail = func(id int64) (*qqmusic.AlbumProfile, error) {
+		return &qqmusic.AlbumProfile{Songs: []qqmusic.Track{{ID: id}}}, nil
+	}
+	a := newTestApp()
+	posts := make(chan func(), 2)
+	a.postFn = func(fn func()) { posts <- fn }
+	// Stop before stream and lyrics requests start.
+	a.pl.Changed = func() {
+		if a.pl.Loading() {
+			a.pl.SuspendForCacheMove()
+		}
+	}
+	a.pl.Cue([]qqmusic.Track{{ID: 1}, {ID: 2}})
+	a.playEntity(route{page: pageAlbum, id: 8})
+	first := wait(t, posts, "first album")
+	a.playEntity(route{page: pageAlbum, id: 9})
+	second := wait(t, posts, "second album")
+	first()
+	if a.pl.Current().ID != 1 {
+		t.Fatal("older selection replaced the queue while the latest album was pending")
+	}
+	a.pl.PlayNow(qqmusic.Track{ID: 3})
+	second()
+	if a.pl.Current().ID != 3 || len(a.pl.Queue()) != 3 {
+		t.Fatal("late album displaced the single")
+	}
+	a.playEntity(route{page: pageAlbum, id: 10})
+	wait(t, posts, "latest album")()
+	if a.pl.Current().ID != 10 || len(a.pl.Queue()) != 1 {
+		t.Fatal("latest album did not play")
+	}
+}
+
+// A late playlist used to displace a newer single, even when the play click joined a page load.
+func TestPlaylistPlayRequestOrder(t *testing.T) {
+	old := playlistDetail
+	defer func() { playlistDetail = old }()
+	playlistDetail = func(id int64) (*qqmusic.Playlist, error) {
+		return &qqmusic.Playlist{ID: id, Tracks: []qqmusic.Track{{ID: id}}}, nil
+	}
+	a := newTestApp()
+	posts := make(chan func(), 2)
+	a.postFn = func(fn func()) { posts <- fn }
+	a.pl.Changed = func() {
+		if a.pl.Loading() {
+			a.pl.SuspendForCacheMove()
+		}
+	}
+	a.loadPlaylist(1, true)
+	first := wait(t, posts, "first playlist")
+	a.pl.PlayNow(qqmusic.Track{ID: 2})
+	first()
+	if a.pl.Current().ID != 2 || a.playlists[1] == nil {
+		t.Fatal("late playlist should only populate the cache")
+	}
+
+	a.loadPlaylist(3, false)
+	third := wait(t, posts, "playlist detail")
+	a.loadPlaylist(4, true)
+	fourth := wait(t, posts, "other playlist")
+	a.loadPlaylist(3, true)
+	fourth()
+	if a.pl.Current().ID != 2 {
+		t.Fatal("joining a detail load did not supersede the earlier play click")
+	}
+	third()
+	if a.pl.Current().ID != 3 || len(a.playAfterPl) != 0 {
+		t.Fatal("latest play click was not consumed")
+	}
+}
+
+// Overview fills a full album row beyond Smartbox's 2-album cap by merging
+// artist discography and distinct albums from loaded songs without duplicates.
+func TestSearchOverviewAlbumsFillsRow(t *testing.T) {
+	a := newTestApp()
+	a.artists[7] = &artistData{
+		albums: []qqmusic.AlbumProfile{
+			{Album: qqmusic.Album{ID: 2, Name: "之乎者也"}},
+			{Album: qqmusic.Album{ID: 3, Name: "未来主人翁"}},
+			{Album: qqmusic.Album{ID: 4, Name: "原乡"}},
+		},
+	}
+	d := &searchData{
+		smart: &qqmusic.Suggestions{
+			Artists: []qqmusic.Artist{{ID: 7, Name: "罗大佑"}},
+			Albums: []qqmusic.AlbumProfile{
+				{Album: qqmusic.Album{ID: 1, Name: "爱人同志"}},
+				{Album: qqmusic.Album{ID: 2, Name: "之乎者也"}},
+			},
+		},
+		res: qqmusic.SearchResult{
+			Songs: []qqmusic.Track{
+				{ID: 101, Name: "东方之珠", Album: qqmusic.Album{ID: 5, Name: "皇后大道东"}},
+				{ID: 102, Name: "恋曲1990", Album: qqmusic.Album{ID: 1, Name: "爱人同志"}},
+				{ID: 103, Name: "恋曲2000", Album: qqmusic.Album{ID: 6, Name: "恋曲2000"}},
+			},
+		},
+	}
+	entity, ok := directEntity("罗大佑", *d.smart)
+	if !ok {
+		t.Fatal("expected artist entity")
+	}
+	got := a.overviewAlbums("罗大佑", d, entity, true, 5)
+	var ids []int64
+	for _, al := range got {
+		ids = append(ids, al.ID)
+	}
+	if !slices.Equal(ids, []int64{1, 2, 3, 4, 5}) {
+		t.Fatalf("overviewAlbums ids = %v, want [1 2 3 4 5]", ids)
+	}
+}
+
+// Only exact artist and album matches open a detail page from the overview.
+func TestSearchDirectEntity(t *testing.T) {
+	for _, tc := range []struct {
+		name, label string
+		target      route
+	}{
+		{"MyGO", "查看歌手", route{page: pageArtist, id: 7}},
+		{"迷跡波", "查看专辑", route{page: pageAlbum, id: 8}},
+	} {
+		a := catalogApp()
+		d := a.searches[route{page: pageSearch, query: "MyGO", kind: qqmusic.SearchSongs}]
+		d.smart.Albums = []qqmusic.AlbumProfile{*a.albums[8].album}
+		d.smart.Songs = d.res.Songs
+		if _, ok := directEntity("春日影", *d.smart); ok {
+			t.Fatal("song became a direct entity")
+		}
+		a.searches[route{page: pageSearch, query: tc.name, kind: qqmusic.SearchSongs}] = d
+		a.switchRoot(route{page: pageSearch, query: tc.name})
+		tt := ui.NewTester(a.view, 1200, 800)
+		tt.Frame()
+		if err := tt.Click(tc.label); err != nil {
+			t.Fatal(err)
+		}
+		if a.route != tc.target {
+			t.Fatalf("opened %+v", a.route)
+		}
+		tt.Close()
+	}
+}
+
+// Clicking a hot search item on the empty search page searches for its query immediately.
+func TestSearchHotChoiceAndPlaylistTab(t *testing.T) {
+	asked := fakeSearch(t)
+	a := newTestApp()
+	a.settings = defaultSettings()
+	a.hotSearches = hotSearchState{
+		items: []qqmusic.HotSearchItem{
+			{Query: "发如雪", Description: "正在热搜"},
+			{Query: "燃 容祖儿", Description: "新歌"},
+		},
+		loaded: true,
+		at:     time.Now(),
+	}
+	tt := ui.NewTester(a.view, 1200, 800)
+	defer tt.Close()
+	tt.Frame()
+	if err := tt.Click("搜索"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if err := tt.Click("发如雪"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if got := wait(t, asked, "hot search"); got != (searchRequest{"发如雪", qqmusic.SearchSongs, 0}) {
+		t.Fatalf("hot search asked %+v", got)
+	}
+	if err := tt.Click("歌单"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if got := wait(t, asked, "playlist tab"); got != (searchRequest{"发如雪", qqmusic.SearchPlaylists, 0}) {
+		t.Fatalf("playlist tab asked %+v", got)
+	}
+}
+
+// Each submission starts on overview and switching tabs adds no history entry.
 func TestSearchKinds(t *testing.T) {
 	asked := fakeSearch(t)
 	a := newTestApp()
@@ -72,16 +451,16 @@ func TestSearchKinds(t *testing.T) {
 		t.Fatalf("searched %+v", got)
 	}
 	a.search("迷星叫")
-	if got := wait(t, asked, "the next search"); got.kind != qqmusic.SearchArtists {
+	if got := wait(t, asked, "the next search"); got.kind != qqmusic.SearchSongs || a.route.kind != searchOverview {
 		t.Errorf("the next search looked for kind %d", got.kind)
 	}
 	if !slices.Equal(a.settings.SearchHistory, []string{"迷星叫", "春日影"}) {
 		t.Errorf("history %q", a.settings.SearchHistory)
 	}
 
+	tt.Frame()
 	tt.Key(0, ui.KeyBack)
-	tt.Key(0, ui.KeyBack)
-	if a.route.page != pageHome {
+	if a.route.page != pageSearch || a.route.query != "迷星叫" || len(a.history) != 0 {
 		t.Errorf("back went to %+v", a.route)
 	}
 }
@@ -91,7 +470,7 @@ func TestSearchKinds(t *testing.T) {
 func TestSearchKindFromSongs(t *testing.T) {
 	asked := fakeSearch(t)
 	a := catalogApp()
-	a.open(route{page: pageSearch, query: "MyGO", kind: qqmusic.SearchSongs})
+	a.switchRoot(route{page: pageSearch, query: "MyGO", kind: qqmusic.SearchSongs})
 	tt := ui.NewTester(a.view, 1200, 800)
 	tt.Frame()
 	if err := tt.Click("歌手"); err != nil {
@@ -117,7 +496,7 @@ func TestSearchLoadsMore(t *testing.T) {
 		res:  qqmusic.SearchResult{Users: []qqmusic.User{{UserID: 1, Nickname: "甲"}, {UserID: 2, Nickname: "乙"}}, Total: 5},
 		page: paged{loaded: true, more: true},
 	}
-	a.open(r)
+	a.switchRoot(r)
 	tt := ui.NewTester(a.view, 1200, 800)
 	tt.Frame()
 	tt.Frame()
@@ -131,10 +510,9 @@ func TestSearchLoadsMore(t *testing.T) {
 	}
 }
 
-// A search before, from the empty field's popup, searches again, clicked
-// or chosen with the arrows; it was lost when its option was keyed anew.
+// History items search immediately, including after deleting a preceding item.
 func TestSearchHistoryChoice(t *testing.T) {
-	for _, keys := range []bool{false, true} {
+	for _, remove := range []bool{false, true} {
 		asked := fakeSearch(t)
 		a := newTestApp()
 		a.settings = defaultSettings()
@@ -145,19 +523,23 @@ func TestSearchHistoryChoice(t *testing.T) {
 			t.Fatal(err)
 		}
 		tt.Frame()
-		if keys {
-			tt.Key(0, ui.KeyDown)
-			tt.Key(0, ui.KeyDown)
-			tt.Key(0, ui.KeyEnter)
-		} else if err := tt.Click("迷星叫"); err != nil {
+		want := []string{"迷星叫", "春日影"}
+		if remove {
+			if err := tt.Click("删除最近搜索：春日影"); err != nil {
+				t.Fatal(err)
+			}
+			tt.Frame()
+			want = want[:1]
+		}
+		if err := tt.Click("迷星叫"); err != nil {
 			t.Fatal(err)
 		}
 		tt.Frame()
 		if got := wait(t, asked, "the search"); got.query != "迷星叫" || a.query != "迷星叫" {
-			t.Fatalf("keys %v: searched %+v, field %q", keys, got, a.query)
+			t.Fatalf("searched %+v, field %q", got, a.query)
 		}
-		if !slices.Equal(a.settings.SearchHistory, []string{"迷星叫", "春日影"}) {
-			t.Errorf("keys %v: history %q", keys, a.settings.SearchHistory)
+		if !slices.Equal(a.settings.SearchHistory, want) {
+			t.Errorf("history %q", a.settings.SearchHistory)
 		}
 	}
 }
@@ -175,6 +557,67 @@ func TestSearchHistoryLimit(t *testing.T) {
 	if len(a.settings.SearchHistory) != 50 || a.settings.SearchHistory[0] != "history-25" || slices.Contains(a.settings.SearchHistory[1:], "history-25") {
 		t.Fatalf("history after repeating a search: %q", a.settings.SearchHistory)
 	}
+}
+
+// Scrolling either search list leaves the other list and the clear action in place, even across tab switches.
+func TestSearchIndependentLists(t *testing.T) {
+	fakeSearch(t)
+	a := newTestApp()
+	a.settings = defaultSettings()
+	for i := range 20 {
+		a.settings.SearchHistory = append(a.settings.SearchHistory, fmt.Sprintf("recent-%d", i))
+		a.hotSearches.items = append(a.hotSearches.items, qqmusic.HotSearchItem{Query: fmt.Sprintf("hot-%d", i)})
+	}
+	a.hotSearches.loaded, a.hotSearches.at = true, time.Now()
+	tt := ui.NewTester(a.view, 1200, 600)
+	defer tt.Close()
+	tt.Frame()
+	click := func(label string) {
+		t.Helper()
+		if err := tt.Click(label); err != nil {
+			t.Fatal(err)
+		}
+		tt.Advance(time.Second)
+	}
+	find := func(label string) ui.Rect {
+		t.Helper()
+		r, ok := tt.Find(label)
+		if !ok {
+			t.Fatalf("missing %s", label)
+		}
+		return r
+	}
+	wheel := func(label string) {
+		r := find(label)
+		pt := ui.Point{X: r.X + 24, Y: r.Y + 12}
+		tt.MoveTo(pt)
+		tt.Wheel(pt, 0, 210, false, 0)
+		tt.Advance(time.Second)
+	}
+	click("搜索")
+	clearY, hotY := find("清空搜索历史").Y, find("hot-5").Y
+	wheel("recent-0")
+	recentY := find("recent-5").Y
+	if recentY >= hotY || find("hot-5").Y != hotY || find("清空搜索历史").Y != clearY {
+		t.Fatal("history scroll moved the header or the hot list, or failed to scroll")
+	}
+	wheel("hot-0")
+	if find("recent-5").Y != recentY || find("hot-5").Y >= hotY {
+		t.Fatal("hot list did not scroll independently")
+	}
+	tt.Resize(850, 600)
+	tt.Advance(time.Second)
+	click("热门搜索")
+	if _, ok := tt.Find("recent-5"); ok {
+		t.Fatal("history still mounted on the hot tab")
+	}
+	find("hot-5")
+	click("最近搜索")
+	if find("recent-5").Y != recentY {
+		t.Fatal("history lost its position after switching tabs")
+	}
+	click("清空搜索历史")
+	find("hot-5")
 }
 
 // A long search history scrolls to older entries, which can still be chosen.
@@ -195,46 +638,17 @@ func TestSearchHistoryScroll(t *testing.T) {
 	if !ok {
 		t.Fatal("no history")
 	}
-	tt.Move(r.X+20, r.Y+10)
+	tt.MoveTo(ui.Point{X: r.X + 20, Y: r.Y + 10})
 	tt.Frame()
-	tt.Wheel(r.X+20, r.Y+10, 0, 2000)
+	tt.Wheel(ui.Point{X: r.X + 20, Y: r.Y + 10}, 0, 2000, false, 0)
 	tt.Advance(time.Second)
 	tt.Frame()
-	if a.historyScroll.Y <= 0 {
+	if a.pageState().scroll.Y() <= 0 {
 		t.Fatal("history did not scroll in a tall window")
 	}
 	if err := tt.Click("history-49"); err != nil {
 		t.Fatal(err)
 	}
-	tt.Frame()
-	if got := wait(t, asked, "the search"); got.query != "history-49" {
-		t.Fatalf("searched %+v", got)
-	}
-}
-
-// Arrow keys bring an older history entry into view before choosing it.
-func TestSearchHistoryKeyboardScroll(t *testing.T) {
-	asked := fakeSearch(t)
-	a := newTestApp()
-	a.settings = defaultSettings()
-	for i := range searchHistoryLimit {
-		a.settings.SearchHistory = append(a.settings.SearchHistory, fmt.Sprintf("history-%02d", i))
-	}
-	tt := ui.NewTester(a.view, 1200, 600)
-	tt.Frame()
-	if err := tt.Click("搜索"); err != nil {
-		t.Fatal(err)
-	}
-	tt.Frame()
-	for range searchHistoryLimit {
-		tt.Key(0, ui.KeyDown)
-	}
-	tt.Frame()
-	r, ok := tt.Find("history-49")
-	if !ok || r.Y < 0 || r.Y+r.H > 600 {
-		t.Fatalf("highlighted history is outside the window: %+v", r)
-	}
-	tt.Key(0, ui.KeyEnter)
 	tt.Frame()
 	if got := wait(t, asked, "the search"); got.query != "history-49" {
 		t.Fatalf("searched %+v", got)
@@ -266,6 +680,7 @@ func TestSuggestionOpensPage(t *testing.T) {
 		Albums: []qqmusic.AlbumProfile{{Album: qqmusic.Album{ID: 8, Name: "迷跡波"}, Artists: []qqmusic.Artist{{Name: "MyGO!!!!!"}}}},
 		Order:  []string{"albums"},
 	})
+	a.refreshView()
 	tt.Frame()
 	if err := tt.Click("专辑：迷跡波"); err != nil {
 		t.Fatal(err)
@@ -304,6 +719,7 @@ func TestArtistAlbums(t *testing.T) {
 	}
 	d.albums = []qqmusic.AlbumProfile{{Album: qqmusic.Album{ID: 8, Name: "迷跡波"}}}
 	d.albumsPage = paged{loaded: true}
+	a.refreshView()
 	tt.Frame()
 	if err := tt.Click("迷跡波"); err != nil {
 		t.Fatal(err)
@@ -314,118 +730,6 @@ func TestArtistAlbums(t *testing.T) {
 
 	if len(albums) > 0 {
 		t.Error("the albums were asked for again")
-	}
-}
-
-// A click on an episode plays the podcast's episodes from it, those with
-// audio, and Now Playing shows what it is about in place of lyrics.
-func TestPlayEpisode(t *testing.T) {
-	a := newTestApp()
-	a.settings = defaultSettings()
-	pod := &qqmusic.Podcast{ID: 5, Name: "夜航", DJ: qqmusic.User{UserID: 6, Nickname: "主播"}}
-	ep := func(id, audio int64, name string) qqmusic.Program {
-		p := qqmusic.Program{ID: id, Name: name, Duration: 600000, Description: name + "的简介"}
-		p.MainSong.ID = audio
-		return p
-	}
-	a.podcasts[5] = &podcastData{podcast: pod, programs: []qqmusic.Program{ep(1, 11, "第三期"), ep(2, 0, "第二期"), ep(3, 13, "第一期")}, page: paged{loaded: true}}
-	a.open(route{page: pagePodcast, id: 5})
-	tt := ui.NewTester(a.view, 1200, 800)
-	tt.Frame()
-	if err := tt.Click("第一期"); err != nil {
-		t.Fatal(err)
-	}
-	cur := a.pl.Current()
-	if cur == nil || cur.ID != 13 || cur.ProgramID != 3 || cur.PodcastID != 5 || len(a.pl.Queue()) != 2 {
-		t.Fatalf("playing %+v of %d", cur, len(a.pl.Queue()))
-	}
-	a.pl.SetLyrics(nil)
-	tt.Advance(time.Second)
-	tt.Frame()
-	if err := tt.Click("打开正在播放"); err != nil {
-		t.Fatal(err)
-	}
-	tt.Advance(time.Second)
-	tt.Frame()
-	if !a.nowPlaying || a.npPane != paneProgram || !tt.HasText("第一期的简介") {
-		t.Fatalf("Now Playing open %v on pane %d", a.nowPlaying, a.npPane)
-	}
-}
-
-// An episode's host in Now Playing opens its podcast's page, closing Now
-// Playing, though that is the page it covers: it did nothing, as the page
-// was open.
-func TestEpisodeOpensPodcast(t *testing.T) {
-	a := catalogApp()
-	a.open(route{page: pagePodcast, id: 5})
-	d := a.podcasts[5]
-	a.playProgram(d, 0)
-	a.pl.SetLyrics(nil)
-	a.nowPlaying, a.npPane = true, paneProgram
-	tt := ui.NewTester(a.view, 1200, 800)
-	tt.Advance(time.Second)
-	tt.Frame()
-	// The host, as Now Playing credits them, not the podcast's.
-	r, ok := tt.Find(d.podcast.DJ.Nickname)
-	if !ok {
-		t.Fatal("no host")
-	}
-	tt.ClickAt(r.X+4, r.Y+r.H/2)
-	tt.Frame()
-	if a.nowPlaying || a.route != (route{page: pagePodcast, id: 5}) {
-		t.Fatalf("Now Playing open %v over %+v", a.nowPlaying, a.route)
-	}
-}
-
-// A podcast's card in the tab opens its page; the button on its cover plays
-// its newest episode instead, and leaves the tab open.
-func TestPodcastCard(t *testing.T) {
-	a := catalogApp()
-	a.open(route{page: pagePodcasts})
-	tt := ui.NewTester(a.view, 1200, 800)
-	tt.Frame()
-	r, ok := tt.Find("夜航电台")
-	if !ok {
-		t.Fatal("no card")
-	}
-	// The button shows under the pointer, in the corner of the square
-	// cover.
-	x, y := r.X+r.W-29, r.Y+r.W-29
-	tt.Move(x, y)
-	tt.Advance(time.Second)
-	tt.Frame()
-	tt.ClickAt(x, y)
-	tt.Frame()
-	if cur := a.pl.Current(); cur == nil || cur.ProgramID != 40 || a.route.page != pagePodcasts {
-		t.Fatalf("playing %+v on %+v", cur, a.route)
-	}
-	tt.ClickAt(r.X+r.W/2, r.Y+r.W/2)
-	tt.Frame()
-	if a.route != (route{page: pagePodcast, id: 5}) {
-		t.Fatalf("opened %+v", a.route)
-	}
-}
-
-// A page of popular podcasts lists only those not listed yet, and the next
-// starts past all of it. NetEase's pages overlap: the tab listed podcasts
-// twice, two cards under one key sharing their state.
-func TestHotPodcastsOverlap(t *testing.T) {
-	pods := func(ids ...int64) []qqmusic.Podcast {
-		var out []qqmusic.Podcast
-		for _, id := range ids {
-			out = append(out, qqmusic.Podcast{ID: id})
-		}
-		return out
-	}
-	var tab podcastTab
-	tab.addHot(pods(1, 2, 3))
-	tab.addHot(pods(4, 2, 5))
-	var ids []int64
-	for _, p := range tab.hot {
-		ids = append(ids, p.ID)
-	}
-	if !slices.Equal(ids, []int64{1, 2, 3, 4, 5}) || tab.hotAt != 6 {
-		t.Fatalf("listed %v, next from %d", ids, tab.hotAt)
 	}
 }
 
@@ -446,14 +750,14 @@ func TestAlbumLinkInRow(t *testing.T) {
 	if !ok {
 		t.Fatal("no album")
 	}
-	tt.ClickAt(r.X+8, r.Y+r.H/2)
+	tt.ClickAt(ui.Point{X: r.X + 8, Y: r.Y + r.H/2})
 	tt.Frame()
 	if a.route != (route{page: pageAlbum, id: 8}) || a.pl.Current() != nil {
 		t.Fatalf("opened %+v, playing %+v", a.route, a.pl.Current())
 	}
 }
 
-// catalogApp is an app with an artist, album, user and podcast loaded, and
+// catalogApp is an app with an artist, album and user loaded, and
 // searches for each kind, to look at.
 func catalogApp() *app {
 	a := newTestApp()
@@ -481,21 +785,6 @@ func catalogApp() *app {
 	a.albums[8] = &albumData{album: &qqmusic.AlbumProfile{Album: al, Artists: []qqmusic.Artist{band}, PublishTime: day, Description: "MyGO!!!!! 的第一张专辑。", Songs: songs}}
 	user := qqmusic.User{UserID: 9, Nickname: "听歌的人", Signature: "在音乐里，寻找同路的人。", Follows: 12, Followeds: 24}
 	a.users[9] = &userData{user: &user, playlists: []qqmusic.Playlist{{ID: 30, Name: "通勤路上", TrackCount: 40}, {ID: 31, Name: "睡前", TrackCount: 12}}}
-	pod := &qqmusic.Podcast{ID: 5, Name: "夜航电台", Category: "情感", DJ: user, ProgramCount: 120, SubCount: 34000, Description: "每晚陪你说说话。"}
-	var programs []qqmusic.Program
-	for i := range 4 {
-		p := qqmusic.Program{ID: int64(40 + i), Name: fmt.Sprintf("第 %d 期：晚安", 120-i), Duration: 1800000, CreateTime: day - int64(i)*7*86400000}
-		p.MainSong.ID = int64(50 + i)
-		programs = append(programs, p)
-	}
-	a.podcasts[5] = &podcastData{podcast: pod, programs: programs, page: paged{loaded: true}}
-	var hot []qqmusic.Podcast
-	for i, name := range []string{"深夜书店", "城市漫游", "慢慢说", "周末早餐", "通勤十分钟", "老唱片"} {
-		hot = append(hot, qqmusic.Podcast{ID: int64(60 + i), Name: name, DJ: qqmusic.User{Nickname: "主播"}, RcmdText: "陪你度过每个夜晚", PlayCount: float64(1e6 * (i + 1))})
-	}
-	subbed := *pod
-	subbed.LastProgram = programs[0].Name
-	a.podcastTab = &podcastTab{subs: []qqmusic.Podcast{subbed}, picks: hot[:3], hot: hot, hotPage: paged{loaded: true}}
 	for _, res := range []struct {
 		kind qqmusic.SearchType
 		res  qqmusic.SearchResult
@@ -503,10 +792,30 @@ func catalogApp() *app {
 		{qqmusic.SearchSongs, qqmusic.SearchResult{Songs: songs, Total: 38}},
 		{qqmusic.SearchArtists, qqmusic.SearchResult{Artists: []qqmusic.ArtistProfile{*a.artists[7].profile, {Artist: qqmusic.Artist{ID: 10, Name: "Ave Mujica"}}}, Total: 2}},
 		{qqmusic.SearchAlbums, qqmusic.SearchResult{Albums: albums, Total: 6}},
+		{qqmusic.SearchPlaylists, qqmusic.SearchResult{Playlists: []qqmusic.Playlist{
+			{ID: 501, Name: "MyGO!!!!! 全曲循环收藏", PlayCount: 480000, TrackCount: 38},
+			{ID: 502, Name: "邦邦乐队燃向摇滚精选", PlayCount: 1120000, TrackCount: 52},
+			{ID: 503, Name: "雨夜情绪向日系乐队", PlayCount: 290000, TrackCount: 24},
+			{ID: 504, Name: "BanG Dream! 动画插曲合集", PlayCount: 850000, TrackCount: 44},
+		}, NextPage: -1}},
 		{qqmusic.SearchUsers, qqmusic.SearchResult{Users: []qqmusic.User{user, {UserID: 10, Nickname: "夏日来信"}}, Total: 2}},
-		{qqmusic.SearchPodcasts, qqmusic.SearchResult{Podcasts: []qqmusic.Podcast{*pod}, Total: 1}},
 	} {
 		a.searches[route{page: pageSearch, query: "MyGO", kind: res.kind}] = &searchData{res: res.res, page: paged{loaded: true}}
+	}
+	a.searches[route{page: pageSearch, query: "MyGO", kind: qqmusic.SearchSongs}].smart = &qqmusic.Suggestions{Artists: []qqmusic.Artist{{ID: 7, Name: "MyGO"}}, Albums: albums}
+	a.hotSearches = hotSearchState{
+		items: []qqmusic.HotSearchItem{
+			{Query: "发如雪", Description: "正在热搜"},
+			{Query: "隔岸", Description: "正在热搜"},
+			{Query: "天龙八部之宿敌", Description: "正在热搜"},
+			{Query: "燃 容祖儿", Description: "新歌"},
+			{Query: "泪海", Description: "正在热搜"},
+			{Query: "春日影", Description: "正在热搜"},
+			{Query: "迷星叫", Description: "正在热搜"},
+			{Query: "晴天", Description: "正在热搜"},
+		},
+		loaded: true,
+		at:     time.Now(),
 	}
 	return a
 }
@@ -518,48 +827,57 @@ var catalogScenes = []struct {
 	tab  int
 }{
 	{"search-songs", route{page: pageSearch, query: "MyGO", kind: qqmusic.SearchSongs}, 0},
+	{"search-overview", route{page: pageSearch, query: "MyGO"}, 0},
+	{"search-history", route{page: pageSearch}, 0},
+	{"search-mine", route{page: pageSearch, query: "MyGO", kind: searchMine}, 0},
 	{"search-artists", route{page: pageSearch, query: "MyGO", kind: qqmusic.SearchArtists}, 0},
 	{"search-albums", route{page: pageSearch, query: "MyGO", kind: qqmusic.SearchAlbums}, 0},
+	{"search-playlists", route{page: pageSearch, query: "MyGO", kind: qqmusic.SearchPlaylists}, 0},
 	{"search-users", route{page: pageSearch, query: "MyGO", kind: qqmusic.SearchUsers}, 0},
-	{"search-podcasts", route{page: pageSearch, query: "MyGO", kind: qqmusic.SearchPodcasts}, 0},
 	{"artist", route{page: pageArtist, id: 7}, artistHot},
 	{"artist-albums", route{page: pageArtist, id: 7}, artistAlbums},
 	{"artist-events", route{page: pageArtist, id: 7}, artistEvents},
 	{"album", route{page: pageAlbum, id: 8}, 0},
 	{"user", route{page: pageUser, id: 9}, 0},
-	{"podcast", route{page: pagePodcast, id: 5}, 0},
-	{"podcasts", route{page: pagePodcasts}, 0},
 }
 
-// With NM_FRAMES set, saves the pages of searches, artists, albums, users
-// and podcasts in the light and the dark.
+// With NM_FRAMES set, saves search, artist, album and user pages in both themes.
 func TestCatalogFrames(t *testing.T) {
 	dir := os.Getenv("NM_FRAMES")
 	if dir == "" {
 		t.Skip()
 	}
 	for _, s := range catalogScenes {
-		for _, dark := range []bool{false, true} {
-			a := catalogApp()
-			a.artistTab = s.tab
-			a.open(s.r)
-			tt := ui.NewTester(a.view, 1200, 800)
-			tt.SetDark(dark)
-			tt.Advance(time.Second)
-			tt.Frame()
-			name := s.name
-			if dark {
-				name += "-dark"
+		t.Run(s.name, func(t *testing.T) {
+			for _, dark := range []bool{false, true} {
+				a := catalogApp()
+				a.settings.SearchHistory = []string{"MyGO", "迷跡波", "春日影"}
+				if s.r.kind == searchMine {
+					a.profile = &qqmusic.Profile{UserID: 1, Nickname: "灯"}
+					a.mine = []qqmusic.Playlist{{ID: 10, Name: "深夜循环"}, {ID: 11, Name: "练习曲"}}
+					songs := a.artists[7].profile.Songs
+					a.playlists[10] = &qqmusic.Playlist{ID: 10, Name: "深夜循环", Tracks: songs[:4]}
+					a.playlists[11] = &qqmusic.Playlist{ID: 11, Name: "练习曲", Tracks: songs[2:]}
+				}
+				a.artistTab = s.tab
+				a.open(s.r)
+				tt := ui.NewTester(a.view, 1200, 800)
+				tt.SetDark(dark)
+				tt.Advance(time.Second)
+				tt.Frame()
+				name := s.name
+				if dark {
+					name += "-dark"
+				}
+				f, _ := os.Create(filepath.Join(dir, "catalog-"+name+".png"))
+				png.Encode(f, tt.Image())
+				f.Close()
 			}
-			f, _ := os.Create(filepath.Join(dir, "catalog-"+name+".png"))
-			png.Encode(f, tt.Image())
-			f.Close()
-		}
+		})
 	}
 }
 
-// The pages of searches, artists, albums, users and podcasts ask for no
-// frames once shown.
+// Search, artist, album and user pages ask for no frames once shown.
 func TestCatalogFrameBudget(t *testing.T) {
 	for _, s := range catalogScenes {
 		a := catalogApp()
@@ -569,7 +887,7 @@ func TestCatalogFrameBudget(t *testing.T) {
 		tt.Advance(time.Second)
 		tt.Frame()
 		tt.Advance(time.Second)
-		if tt.FramePending() {
+		if tt.FrameRequested() {
 			t.Errorf("%s asks for frames while idle", s.name)
 		}
 	}
@@ -656,6 +974,7 @@ func TestArtistSongsByLatest(t *testing.T) {
 	}
 	// As the answer lands, which post drops without a window.
 	d.latest, d.latestLoading = []qqmusic.Track{song(2, "新歌"), song(3, "更新的歌")}, false
+	a.refreshView()
 	tt.Frame()
 	if err := tt.Click("新歌"); err != nil {
 		t.Fatal(err)
@@ -681,57 +1000,27 @@ func TestArtistSongsByLatest(t *testing.T) {
 func TestCommentCountHoldsWhileLoading(t *testing.T) {
 	a, tt, _ := coverApp(t)
 	a.comments = commentState{track: 2, loaded: true, total: 128}
+	a.refreshView()
 	tt.Frame()
 	a.pl.Next()
 	a.comments = commentState{track: 3, loading: true}
+	a.refreshView()
 	tt.Frame()
 	if _, ok := tt.Find("评论 128"); !ok {
 		t.Fatal("the count went as the next song's loads")
 	}
 	a.comments.loading, a.comments.loaded, a.comments.total = false, true, 96
+	a.refreshView()
 	tt.Frame()
 	if _, ok := tt.Find("评论 96"); !ok {
 		t.Error("the count did not change once loaded")
 	}
 	a.pl.Next()
 	a.comments = commentState{track: 1, loaded: true}
+	a.refreshView()
 	tt.Advance(time.Second)
 	tt.Frame()
 	if _, ok := tt.Find("评论"); !ok {
 		t.Error("a song without comments shows a count")
-	}
-}
-
-// Now Playing shows an episode's comments, the episode's and not its
-// audio's, under a tab of their own beside what it is about, which stays
-// chosen as the frames go.
-func TestEpisodeComments(t *testing.T) {
-	asked := make(chan string, 4)
-	threadComments = func(thread string, offset, limit int) (*qqmusic.Comments, error) {
-		asked <- thread
-		return &qqmusic.Comments{}, nil
-	}
-	defer func() { threadComments = qqmusic.ThreadComments }()
-	a := newTestApp()
-	a.settings = defaultSettings()
-	a.pl.Cue([]qqmusic.Track{{ID: 13, Name: "第一期", ProgramID: 3, PodcastID: 5, Duration: 600000}})
-	a.pl.SetLyrics(nil)
-	a.nowPlaying = true
-	tt := ui.NewTester(a.view, 1200, 800)
-	tt.Advance(time.Second)
-	tt.Frame()
-	if thread := wait(t, asked, "the comments"); thread != "A_DJ_1_3" {
-		t.Fatalf("asked for the comments of %s", thread)
-	}
-	if a.npPane != paneProgram {
-		t.Fatalf("opened on pane %d", a.npPane)
-	}
-	if err := tt.Click("评论"); err != nil {
-		t.Fatal(err)
-	}
-	tt.Advance(time.Second)
-	tt.Frame()
-	if a.npPane != paneComments {
-		t.Errorf("on pane %d", a.npPane)
 	}
 }

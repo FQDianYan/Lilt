@@ -118,8 +118,8 @@ func TestStreamBufferEndsBelowWatermark(t *testing.T) {
 				if err != io.EOF {
 					wantErr, wantFrames = err, 0
 				}
-				if n != wantFrames || active || p.Buffering() || p.StreamError() != wantErr {
-					t.Fatalf("mixed %d frames, active=%v, buffering=%v, error=%v", n, active, p.Buffering(), p.StreamError())
+				if n != wantFrames || active || p.Buffering() || p.Err() != wantErr {
+					t.Fatalf("mixed %d frames, active=%v, buffering=%v, error=%v", n, active, p.Buffering(), p.Err())
 				}
 			})
 		})

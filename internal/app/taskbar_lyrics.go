@@ -17,18 +17,29 @@ type taskbarLyrics struct {
 	coverWin          *mygo.Window
 	controls          *mygo.Window
 	controlsOpen      bool
-	controlsInfo      ui.Handle
 	coverReady        bool
 	scrub             scrubState
 	stop              func()
 	placement         taskbarLyricsPlacement
 	parent            uintptr
 	revision          uint64
+	viewRevision      externalLyricsRevision
 	ready             bool
 	visible           bool
 	dark              bool
 	lastError         string
 }
+
+var (
+	placeTaskbarLyrics = placeTaskbarLyricsWindow
+	showTaskbarLyrics  = func(w *mygo.Window) {
+		if !w.IsVisible() {
+			w.ShowInactive()
+		}
+	}
+)
+
+func (d *taskbarLyrics) refreshView() { d.viewRevision.refresh() }
 
 func supportsTaskbarLyrics() bool { return runtime.GOOS == "windows" }
 
@@ -137,17 +148,18 @@ func (d *taskbarLyrics) present() {
 	if d.win == nil || !d.ready || !d.a.settings.TaskbarLyrics || d.a.quitting || p.parent == 0 || p.width <= 0 || p.height <= 0 {
 		return
 	}
-	if err := placeTaskbarLyricsWindow(d.win, p); err != nil {
+	if err := placeTaskbarLyrics(d.win, p); err != nil {
 		d.reportError(err)
 		d.hide()
 		return
 	}
 	d.lastError = ""
+	// Show the window before mounting lyricCanvas so MyGo's WindowHidden signal
+	// sees the visible window instead of initializing to true while surface.out
+	// is still false (which would elide the first SurfaceShown event).
+	showTaskbarLyrics(d.win)
 	d.visible = true
-	d.win.Invalidate()
-	if !d.win.IsVisible() {
-		d.win.ShowInactive()
-	}
+	d.refreshView()
 	d.syncCoverWindow()
 }
 
@@ -161,6 +173,7 @@ func (d *taskbarLyrics) reportError(err error) {
 func (d *taskbarLyrics) hide() {
 	d.visible = false
 	d.closeControls()
+	d.refreshView()
 	if d.coverWin != nil && !d.coverWin.IsDestroyed() {
 		d.coverWin.Hide()
 	}

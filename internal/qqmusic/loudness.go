@@ -16,7 +16,10 @@ import (
 	"github.com/egoist/mygo"
 )
 
-const loudnessLifetime = 30 * 24 * time.Hour
+const (
+	loudnessLifetime  = 30 * 24 * time.Hour
+	loudnessSaveDelay = time.Second
+)
 
 var loudnessCacheFile = func() (string, error) {
 	dir, err := mygo.App.Path(mygo.PathUserData)
@@ -35,9 +38,14 @@ type loudnessEntry struct {
 // downloads need not discard measurements, or make cached songs go unbalanced.
 type loudnessCache struct {
 	sync.Mutex
-	loaded  bool
-	path    string
-	entries map[string]loudnessEntry
+	writeMu        sync.Mutex
+	loaded         bool
+	path           string
+	entries        map[string]loudnessEntry
+	lastPut        time.Time
+	saveTimer      *time.Timer
+	version        uint64
+	writtenVersion uint64
 }
 
 var songLoudnessCache = &loudnessCache{}
@@ -85,26 +93,96 @@ func (c *loudnessCache) put(volumes map[string]Loudness, now time.Time) {
 			c.entries[mid] = loudnessEntry{Volume: volume, At: now}
 		}
 	}
-	if c.path == "" {
+	if now.After(c.lastPut) {
+		c.lastPut = now
+	}
+	c.version++
+	if c.saveTimer == nil {
+		c.saveTimer = time.AfterFunc(loudnessSaveDelay, func() { c.persist(true) })
+	}
+}
+
+// FlushLoudnessCache persists any pending loudness measurements before exit.
+func FlushLoudnessCache() { songLoudnessCache.flush() }
+
+// flush waits for any current write and persists the latest measurements.
+func (c *loudnessCache) flush() { c.persist(false) }
+
+func (c *loudnessCache) persist(scheduled bool) {
+	// Serialize snapshots as well as writes so an older version cannot replace
+	// a newer one and readers never wait for JSON encoding or disk I/O.
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	c.Lock()
+	if scheduled || c.saveTimer != nil && c.saveTimer.Stop() {
+		c.saveTimer = nil
+	}
+	ver := c.version
+	if ver == c.writtenVersion {
+		c.Unlock()
 		return
 	}
-	if b, err := json.Marshal(c.entries); err == nil {
-		if os.MkdirAll(filepath.Dir(c.path), 0o700) == nil {
-			_ = os.WriteFile(c.path, b, 0o600)
+	for mid, entry := range c.entries {
+		if c.lastPut.Sub(entry.At) >= loudnessLifetime || entry.Volume.Peak < 0 {
+			delete(c.entries, mid)
 		}
 	}
+	path := c.path
+	var snapshot map[string]loudnessEntry
+	if path != "" {
+		snapshot = make(map[string]loudnessEntry, len(c.entries))
+		for k, v := range c.entries {
+			snapshot[k] = v
+		}
+	}
+	c.Unlock()
+	if path == "" {
+		return
+	}
+	b, err := json.Marshal(snapshot)
+	if err != nil {
+		return
+	}
+	dir := filepath.Dir(path)
+	if os.MkdirAll(dir, 0o700) != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(dir, "loudness-*.part")
+	if err != nil {
+		return
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(b); err != nil {
+		tmp.Close()
+		os.Remove(tmpPath)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpPath)
+		return
+	}
+	if os.Rename(tmpPath, path) != nil {
+		os.Remove(tmpPath)
+		return
+	}
+	c.writtenVersion = ver
 }
 
 // SongLoudness returns the standard master's measurements, also for a song
 // whose audio is already on disk. Failure is optional metadata, not a reason
 // to stop playback; callers should use unity gain when it is unavailable.
 func SongLoudness(t Track) (Loudness, error) {
+	return SongLoudnessContext(context.Background(), t)
+}
+
+// SongLoudnessContext resolves measurements with the caller's cancellation scope.
+func SongLoudnessContext(ctx context.Context, t Track) (Loudness, error) {
 	if t.MID == "" {
 		if known, ok := knownTrack(t.ID); ok {
 			t = known
 		}
 	}
-	volumes, err := SongLoudnesses([]Track{t})
+	volumes, err := songLoudnesses(ctx, []Track{t})
 	if t.MID == "" {
 		if known, ok := knownTrack(t.ID); ok {
 			t = known
@@ -117,6 +195,10 @@ func SongLoudness(t Track) (Loudness, error) {
 // 30. Successful measurements remain available if another song in the batch
 // fails. An absent volume on a valid song means no measurement (0 dB).
 func SongLoudnesses(tracks []Track) (map[string]Loudness, error) {
+	return songLoudnesses(context.Background(), tracks)
+}
+
+func songLoudnesses(ctx context.Context, tracks []Track) (map[string]Loudness, error) {
 	volumes := make(map[string]Loudness, len(tracks))
 	missing := make([]Track, 0, len(tracks))
 	seen := make(map[string]bool, len(tracks))
@@ -144,22 +226,28 @@ func SongLoudnesses(tracks []Track) (map[string]Loudness, error) {
 		missing = append(missing, track)
 	}
 	var failures []error
+	fetched := make(map[string]Loudness, len(missing))
 	for len(missing) > 0 {
+		if err := ctx.Err(); err != nil {
+			failures = append(failures, err)
+			break
+		}
 		n := min(len(missing), 30)
-		batch, err := fetchSongLoudnesses(missing[:n])
+		batch, err := fetchSongLoudnesses(ctx, missing[:n])
 		for mid, volume := range batch {
 			volumes[mid] = volume
+			fetched[mid] = volume
 		}
-		songLoudnessCache.put(batch, now)
 		if err != nil {
 			failures = append(failures, err)
 		}
 		missing = missing[n:]
 	}
+	songLoudnessCache.put(fetched, now)
 	return volumes, errors.Join(failures...)
 }
 
-func fetchSongLoudnesses(tracks []Track) (map[string]Loudness, error) {
+func fetchSongLoudnesses(ctx context.Context, tracks []Track) (map[string]Loudness, error) {
 	const module = "music.pf_song_detail_svr"
 	payload := map[string]any{"comm": map[string]any{"ct": 24, "cv": 0, "uin": "0", "format": "json"}}
 	methods := make([]string, len(tracks))
@@ -180,7 +268,7 @@ func fetchSongLoudnesses(tracks []Track) (map[string]Loudness, error) {
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, musicuURL, bytes.NewReader(b))
 	if err != nil {
