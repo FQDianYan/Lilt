@@ -121,22 +121,36 @@ func savedPlaylists(encryptUin string) ([]Playlist, error) {
 
 func libraryMore(o object) bool { return number(o, "hasmore") == 1 || string(o["hasmore"]) == "true" }
 func DailySongs() ([]Track, error) {
+	tracks, _, err := DailySongsUpdated()
+	return tracks, err
+}
+
+// DailySongsUpdated also returns when QQ generated the list. Right after
+// Beijing midnight the server can still return yesterday's songs; that update
+// time lets callers keep retrying instead of caching them as today's.
+func DailySongsUpdated() ([]Track, time.Time, error) {
 	s, err := signedSession()
 	if err != nil {
-		return nil, err
+		return nil, time.Time{}, err
 	}
 	var data object
 	if err := rpcForSession(context.Background(), s, "music.srfDissInfo.aiDissInfo", "uniform_get_Dissinfo", map[string]any{"dirid": 202, "optype": 3, "tag": 1, "userinfo": 0, "pic_dpi": 300}, &data); err != nil {
-		return nil, err
+		return nil, time.Time{}, err
 	}
 	if code, ok := data["code"]; ok && string(code) != "0" {
-		return nil, fmt.Errorf("qqmusic: daily songs code %s", code)
+		return nil, time.Time{}, fmt.Errorf("qqmusic: daily songs code %s", code)
+	}
+	var updated time.Time
+	if info := obj(data["dirinfo"]); info != nil {
+		if sec := number(info, "mtime"); sec > 0 {
+			updated = time.Unix(sec, 0)
+		}
 	}
 	tracks := recommendationTracks(s, objects(data, "songlist"))
 	for i := range tracks {
 		tracks[i].FromDailyRecommendations = true
 	}
-	return tracks, nil
+	return tracks, updated, nil
 }
 
 func LikedIDs(uid int64) ([]int64, error) {
@@ -603,8 +617,17 @@ func DeletePlaylist(id int64) error {
 	return nil
 }
 
+// FavoritePlaylist saves another creator's playlist to the listener's library.
+func FavoritePlaylist(id int64) error {
+	return editPlaylistFavorite(id, true)
+}
+
 // UnfavoritePlaylist removes another creator's playlist from the listener's library.
 func UnfavoritePlaylist(id int64) error {
+	return editPlaylistFavorite(id, false)
+}
+
+func editPlaylistFavorite(id int64, favorite bool) error {
 	s, err := signedSession()
 	if err != nil {
 		return err
@@ -612,18 +635,42 @@ func UnfavoritePlaylist(id int64) error {
 	if id <= 0 {
 		return errors.New("qqmusic: invalid playlist ID")
 	}
+	method, action := "CancelFavPlaylist", "取消收藏"
+	if favorite {
+		method, action = "FavPlaylist", "收藏"
+	}
 	var data struct {
 		Result *int              `json:"result"`
 		Failed []json.RawMessage `json:"v_failedPlaylistId"`
 	}
-	if err := rpc("music.musicasset.PlaylistFavWrite", "CancelFavPlaylist", map[string]any{"uin": s.MusicID, "v_playlistId": []int64{id}}, &data); err != nil {
+	if err := rpc("music.musicasset.PlaylistFavWrite", method, map[string]any{"uin": s.MusicID, "v_playlistId": []int64{id}}, &data); err != nil {
 		return err
 	}
 	if data.Result == nil || data.Failed == nil {
-		return errors.New("QQ 音乐未确认取消收藏歌单")
+		return errors.New("QQ 音乐未确认" + action + "歌单")
 	}
 	if *data.Result != 0 || len(data.Failed) != 0 {
-		return errors.New("QQ 音乐取消收藏歌单失败")
+		return errors.New("QQ 音乐" + action + "歌单失败")
 	}
 	return nil
+}
+
+// PlaylistFavorited reports whether another creator's playlist is in the listener's library.
+func PlaylistFavorited(id int64) (bool, error) {
+	if _, err := signedSession(); err != nil {
+		return false, err
+	}
+	if id <= 0 {
+		return false, errors.New("qqmusic: invalid playlist ID")
+	}
+	var data object
+	if err := rpc("music.musicasset.PlaylistFavRead", "IsPlaylistFan", map[string]any{"v_tid": []int64{id}}, &data); err != nil {
+		return false, err
+	}
+	var favorited bool
+	raw, ok := obj(data["m_fan"])[strconv.FormatInt(id, 10)]
+	if !ok || string(raw) == "null" || json.Unmarshal(raw, &favorited) != nil {
+		return false, errors.New("QQ 音乐未返回歌单收藏状态")
+	}
+	return favorited, nil
 }

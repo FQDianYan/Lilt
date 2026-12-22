@@ -21,6 +21,8 @@ var fmModes = []struct{ mode, label string }{
 	{qqmusic.FMDefault, "推荐"},
 }
 
+var personalFM = qqmusic.PersonalFM
+
 func fmRadio(mode string) string { return "fm:" + mode }
 
 // radioLabel names a radio as the listener knows it.
@@ -65,7 +67,7 @@ func (a *app) radioFeed(name string) func(got func([]qqmusic.Track)) {
 		switch {
 		case strings.HasPrefix(name, "fm:"):
 			mode := strings.TrimPrefix(name, "fm:")
-			fetch = func() ([]qqmusic.Track, error) { return qqmusic.PersonalFM(mode) }
+			fetch = func() ([]qqmusic.Track, error) { return personalFM(mode) }
 		case name == heartRadio:
 			// More like the last song queued, from the song it began with.
 			q, pid := a.pl.Queue(), a.likedPlaylist()
@@ -244,7 +246,7 @@ func (a *app) fmPage() {
 					}
 					return a.fmMode
 				}, func(mode int) {
-					segmented(&mode, a.action(func() {
+					a.segments(segmentFMMode, &mode, a.action(func() {
 						a.fmMode = mode
 						if strings.HasPrefix(a.pl.Radio(), "fm:") {
 							a.playFM()

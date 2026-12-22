@@ -66,6 +66,10 @@ func (a *app) albumPage() {
 }
 
 func (a *app) albumHeader(al *qqmusic.AlbumProfile) {
+	if a.mobile {
+		a.mobileAlbumHeader(al)
+		return
+	}
 	p := a.pal
 	ui.Row().Style(style.Gap(28), style.Align(style.End), style.Padding(0, 0, 26, 0)).Children(func() {
 		ui.Box().Style(style.Width(212), style.Height(212)).Style(style.Radius(14), style.Shadow(style.BoxShadow{X: 0, Y: 18, Blur: 40, Spread: -10, Color: p.cardShade})).Children(func() {
@@ -128,12 +132,12 @@ func (a *app) albumGrid(albums []qqmusic.AlbumProfile) {
 // and the year it came out.
 func (a *app) albumCard(al *qqmusic.AlbumProfile) {
 	p := a.pal
-	card := ui.ButtonBase().Style(style.Direction(style.Vertical), style.Gap(10), style.Align(style.Stretch)).FocusRing(false).Label(al.Name)
+	card := ui.ButtonBase().Style(style.Direction(style.Vertical), style.Gap(10), style.Align(style.Stretch), style.Justify(style.Start)).FocusRing(false).Label(al.Name)
 	hovered := ui.NewSignal(false)
 	card.OnHover(hovered.Set)
 	card.Children(func() {
 		a.liftingCover(hovered.Get).Children(func() { a.coverFill(al.PicURL, 400, 10) })
-		mediumMusicText(al.Name).Style(style.FontSize(13), style.MaxLines(2), style.LineHeight(1.35))
+		mediumMusicText(al.Name).Style(style.FontSize(13), style.SingleLine(true), style.Ellipsis("…"), style.LineHeight(1.35))
 		var meta []string
 		if a.route.page != pageArtist {
 			meta = append(meta, al.ArtistNames())
@@ -141,7 +145,7 @@ func (a *app) albumCard(al *qqmusic.AlbumProfile) {
 		if al.PublishTime > 0 {
 			meta = append(meta, time.UnixMilli(al.PublishTime).Format("2006"))
 		}
-		musicText(strings.Join(meta, " · ")).Style(style.FontSize(12), style.TextColor(p.muted), style.SingleLine(true), style.Margin(-6, 0, 0, 0))
+		musicText(strings.Join(meta, " · ")).Style(style.FontSize(12), style.TextColor(p.muted), style.SingleLine(true), style.Ellipsis("…"), style.Margin(-6, 0, 0, 0))
 	})
 	card.OnClick(func() {
 		a.open(route{page: pageAlbum, id: al.ID})

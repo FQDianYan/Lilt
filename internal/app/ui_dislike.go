@@ -2,6 +2,7 @@ package app
 
 import (
 	"errors"
+	"time"
 
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -24,6 +25,7 @@ type songDislikes struct {
 type dailyDislikes struct {
 	profile  *qqmusic.Profile
 	ids      map[int64]struct{}
+	lastRead time.Time
 	loading  bool
 	complete bool
 	writes   uint64 // confirmed clicks since this profile was activated
@@ -46,6 +48,7 @@ func (a *app) loadDailyDislikes() {
 		return
 	}
 	d.loading = true
+	d.lastRead = time.Now()
 	uid, writes, read := prof.UserID, d.writes, readSongBlacklist
 	go func() {
 		list, err := read(uid)
@@ -131,7 +134,7 @@ func (a *app) dislikeButton(tr *qqmusic.Track, size float32, color style.Color) 
 				label = "正在提交不喜欢"
 			}
 			iconButton(iconHeartOff, size, color, label, mediaSurface).Style(style.NoShrink(true)).
-				Disabled(func() bool { a.viewRevision(); return status != 0 || !a.nowPlaying }).
+				Disabled(func() bool { return status != 0 || !a.npOpenFlag() }).
 				OnClick(a.action(func() { a.dislikeCurrent(tr) }))
 		})
 	})

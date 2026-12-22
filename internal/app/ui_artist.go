@@ -329,7 +329,14 @@ func (a *app) scrollPageRows(content func(allowHover func() bool, glide *hoverGl
 func (a *app) pageScroll(state *ui.ScrollState) ui.Element {
 	top, bottom := a.insets()
 	a.setPageScroll(state)
-	return ui.ScrollView().Key(a.route).TrackScroll(state).Style(style.Grow(1), style.Padding(top+pageGap, pagePad-12, bottom+32, pagePad-12)).ScrollbarInsets(style.Pad(top, 0, bottom, 0))
+	return ui.ScrollView().Key(a.route).TrackScroll(state).Style(style.Grow(1), style.Padding(top+pageGap, a.listInset(), bottom+32, a.listInset())).ScrollbarInsets(style.Pad(top, 0, bottom, 0))
+}
+
+func (a *app) listInset() float32 {
+	if a.mobile {
+		return a.mobileListInset()
+	}
+	return pagePad - 12
 }
 
 // listPageWithKey gives album grids the same row shell as track lists, keeping
@@ -353,6 +360,10 @@ func (a *app) artistHeader(d *artistData) {
 	songs := ar.Songs
 	if a.artistTab == artistLatest && d.latest != nil {
 		songs = d.latest
+	}
+	if a.mobile {
+		a.mobileArtistHeader(ar, songs)
+		return
 	}
 	ui.Row().Style(style.Gap(28), style.Align(style.End), style.Padding(0, 0, 8, 0)).Children(func() {
 		photo := ar.Avatar
@@ -398,7 +409,7 @@ func (a *app) artistHeader(d *artistData) {
 	ui.Row().Style(style.Align(style.Center), style.Margin(34, 0, 14, 0)).Children(func() {
 		ui.Text(artistTabTitles[a.artistTab]).Style(style.FontSize(19), style.FontWeight(700), style.LetterSpacing(-0.3))
 		ui.Spacer()
-		segmented(&a.artistTab, a.action(func() {
+		a.segments(segmentArtist, &a.artistTab, a.action(func() {
 			a.loadArtist(ar.ID)
 		}), "热门", "最新", "专辑")
 	})
@@ -407,6 +418,10 @@ func (a *app) artistHeader(d *artistData) {
 var artistTabTitles = [...]string{"歌曲", "歌曲", "专辑", "动态"}
 
 func (a *app) artistHeaderSkeleton(s shimmer) {
+	if a.mobile {
+		a.mobileArtistHeaderSkeleton(s)
+		return
+	}
 	ui.Row().Style(style.Gap(28), style.Align(style.End), style.Padding(0, 0, 8, 0)).Children(func() {
 		s.bone(artistPhotoSize/2).Style(style.Width(artistPhotoSize), style.Height(artistPhotoSize))
 		ui.Column().Style(style.Grow(1), style.Shrink(1), style.MinWidth(0), style.Gap(8)).Children(func() {

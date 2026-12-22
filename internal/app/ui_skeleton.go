@@ -96,15 +96,15 @@ func boneWidth(i int) float32 { return boneWidths[i%len(boneWidths)] }
 // Skeletons of the pages, shaped as homePage, chartsPage, trackRows and
 // the cards they show.
 
+// homeSkeleton fills the home sections below the daily card's slot.
 func (a *app) homeSkeleton(s shimmer) {
-	s.bone(dailyRadius).Style(style.Height(dailyHeight))
 	cards := a.columns(168)
-	if a.profile != nil {
+	if a.homeProfile() != nil {
 		a.songShelfSkeleton(s)
 		a.section("今日为你推荐")
 		a.playlistCardsSkeleton(s, cards, 168, false)
 	}
-	if a.profile != nil {
+	if a.homeProfile() != nil {
 		a.songShelfSkeleton(s)
 	}
 	a.section("精选歌单")
@@ -151,7 +151,8 @@ func (a *app) playlistCardsSkeleton(s shimmer, n int, min float32, freq bool) {
 // the header, which may hold blocks of its own.
 func (a *app) trackSkeleton(s shimmer, covers bool, header func()) {
 	top, bottom := a.insets()
-	ui.Column().Key("skeleton").Style(style.Grow(1), style.Padding(top+pageGap, pagePad-12, bottom+32, pagePad-12)).Children(func() {
+	inset := a.listInset()
+	ui.Column().Key("skeleton").Style(style.Grow(1), style.Padding(top+pageGap, inset, bottom+32, inset)).Children(func() {
 		a.trackSkeletonRows(s, covers, header)
 	})
 }
@@ -160,8 +161,12 @@ func (a *app) trackSkeletonRows(s shimmer, covers bool, header func()) {
 	c := ui.Current()
 	view := c.Size().Peek()
 	w, h := view.Width, view.Height
-	wide := w-sidebarWidth > 820
 	header()
+	if a.mobile {
+		a.mobileTrackSkeletonRows(s, h)
+		return
+	}
+	wide := w-sidebarWidth > 820
 	for i := range max(8, int(h/54)) {
 		ui.Row().Key(i).Style(style.Height(54), style.NoShrink(true), style.Padding(0, 12, 0, 12), style.Gap(14), style.Align(style.Center)).Children(func() {
 			ui.Box().Style(style.Width(26), style.Align(style.Center), style.Justify(style.Center)).Children(func() { s.text(13, 1.3).Style(style.Width(12)) })
@@ -185,6 +190,10 @@ func (a *app) trackSkeletonRows(s shimmer, covers bool, header func()) {
 
 // playlistHeaderSkeleton is playlistHeader while the playlist loads.
 func (a *app) playlistHeaderSkeleton(s shimmer) {
+	if a.mobile {
+		a.mobileCollectionSkeleton(s)
+		return
+	}
 	ui.Row().Style(style.Gap(28), style.Align(style.End), style.Padding(0, 0, 26, 0)).Children(func() {
 		s.bone(14).Style(style.Width(212), style.Height(212))
 		ui.Column().Style(style.Grow(1), style.Shrink(1), style.MinWidth(0), style.Gap(8)).Children(func() {

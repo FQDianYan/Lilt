@@ -280,7 +280,7 @@ func (s *testSessionSecrets) Get(string) ([]byte, error) {
 	return bytes.Clone(s.entry), nil
 }
 
-func (s *testSessionSecrets) Set(_ string, b []byte) error {
+func (s *testSessionSecrets) Set(_ string, b []byte, _ ...mygo.SecretOptions) error {
 	if s.writeErr != nil {
 		return s.writeErr
 	}
@@ -369,6 +369,34 @@ func TestOversizedQQRenewalSurvivesRestart(t *testing.T) {
 	}
 	if files, err := os.ReadDir(dir); err != nil || len(files) != 0 {
 		t.Fatal("logout did not remove the encrypted session file")
+	}
+}
+
+// LocalAccount exposes a usable positive UID and nickname from the in-memory session without a refresh or server lookup.
+func TestLocalAccount(t *testing.T) {
+	prior := sessionSnapshot()
+	t.Cleanup(func() { setSession(prior) })
+
+	setSession(Session{MusicID: "10001", MusicKey: "key", LoginType: 2, Nickname: "本地听众"})
+	if profile := LocalAccount(); profile == nil || profile.UserID != 10001 || profile.Nickname != "本地听众" {
+		t.Fatalf("usable session returned %+v", profile)
+	}
+
+	setSession(Session{MusicID: "10002", MusicKey: "key", LoginType: 2, Nickname: "", CreatedAt: 1, ExpiresIn: 1, RefreshToken: "refresh"})
+	if profile := LocalAccount(); profile == nil || profile.UserID != 10002 || profile.Nickname != "10002" {
+		t.Fatalf("refreshable expired session returned %+v", profile)
+	}
+
+	for _, session := range []Session{
+		{},
+		{MusicID: "not-a-uid", MusicKey: "key", LoginType: 2},
+		{MusicID: "-1", MusicKey: "key", LoginType: 2},
+		{MusicID: "10003", MusicKey: "key", LoginType: 2, CreatedAt: 1, ExpiresIn: 1},
+	} {
+		setSession(session)
+		if profile := LocalAccount(); profile != nil {
+			t.Fatalf("unusable session returned %+v", profile)
+		}
 	}
 }
 

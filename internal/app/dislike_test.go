@@ -358,6 +358,46 @@ func TestDislikedRecommendationStaysVisibleAndCanBeSelected(t *testing.T) {
 	}
 }
 
+func TestMobileDailyBlacklistPlayback(t *testing.T) {
+	a := newTestApp()
+	a.mobile = true
+	a.settings = defaultSettings()
+	a.profile = &qqmusic.Profile{UserID: 10001}
+	a.route = route{page: pageDaily}
+	a.daily = []qqmusic.Track{
+		{ID: 42, Name: "屏蔽曲目", RecommendationAccount: 10001, FromDailyRecommendations: true},
+		{ID: 43, Name: "下一首", RecommendationAccount: 10001, FromDailyRecommendations: true},
+	}
+	tt := ui.NewTester(a.view, 390, 800)
+	defer tt.Close()
+	// The remote list can arrive after the mobile page is visible.
+	a.dailyDislikes = &dailyDislikes{profile: a.profile, ids: map[int64]struct{}{42: {}}, complete: true}
+	a.refreshView()
+	tt.Advance(time.Second)
+	const row = "屏蔽曲目（已不喜欢）"
+	if item, ok := tt.AccessByRole(ui.RoleButton, row); !ok || item.Disabled {
+		t.Fatal("blacklist sync should mark the mobile row without disabling it")
+	}
+	if err := tt.Click("播放全部"); err != nil {
+		t.Fatal(err)
+	}
+	if tr := a.pl.Current(); tr == nil || tr.ID != 43 {
+		t.Fatal("mobile play all did not skip the blacklisted first song")
+	}
+	tt.Advance(time.Second)
+	if err := tt.Click(row); err != nil {
+		t.Fatal(err)
+	}
+	if !a.skipRecommendation(a.pl.Current()) {
+		t.Fatal("manual replay should retain the blacklist mark")
+	}
+	a.setNowPlaying(true)
+	tt.Advance(time.Second)
+	if button, ok := tt.AccessByRole(ui.RoleButton, dislikedLabel); !ok || !button.Disabled {
+		t.Fatal("mobile player did not show the confirmed dislike")
+	}
+}
+
 func TestDislikedSongDoesNotAcceptNewLike(t *testing.T) {
 	a := newTestApp()
 	a.profile = &qqmusic.Profile{UserID: 10001}

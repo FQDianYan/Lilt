@@ -50,7 +50,7 @@ func (a *app) releaseInfoButton(notice string) {
 		return
 	}
 	p := a.pal
-	b := albumIconButton(iconInfo, p.muted, "发行信息", 0)
+	b := albumIconButton(iconAlbumInfo, p.muted, "发行信息", 0)
 	a.readingPopover(b, nil, readingHoverDelay, readingClick, func(panel ui.Element) {
 		const textSize, leading, gutter, chrome = 13, 1.6, 12, 34
 		font := func() style.Attr {

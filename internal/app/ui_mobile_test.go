@@ -1,0 +1,1314 @@
+package app
+
+import (
+	"context"
+	"encoding/json"
+	"image/color"
+	"os"
+	"path/filepath"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+
+	"lilt/internal/player"
+	"lilt/internal/qqmusic"
+)
+
+// The status-bar scrim fades in with scroll on Home and Library, stays on for pages whose controls sit over it, and fades out below the status area.
+func TestMobileStatusScrim(t *testing.T) {
+	const (
+		top        float32 = 44
+		scrollMid  float32 = 12
+		scrollFull float32 = 44
+	)
+	channelDelta := func(a, b uint8) int {
+		if a > b {
+			return int(a - b)
+		}
+		return int(b - a)
+	}
+	delta := func(c, base color.RGBA) int {
+		return channelDelta(c.R, base.R) + channelDelta(c.G, base.G) + channelDelta(c.B, base.B)
+	}
+	render := func(t *testing.T, page pageKind, persistent bool) (*ui.Tester, ui.Element, *ui.ScrollState) {
+		t.Helper()
+		a := newTestApp()
+		a.mobile = true
+		a.route = route{page: page}
+		a.pal = paletteForDark(false)
+		scroll := a.pageState().scroll
+		background := radixRed(false, 9)
+		var scrim ui.Element
+		tt := ui.NewTester(func() {
+			ui.Column().Style(fullPlaybackLayer(), s.Background(background)).Children(func() {
+				if persistent {
+					scrim = a.mobileStatusScrim(nil)
+					return
+				}
+				ui.ScrollView().Scrollbars(false).TrackScroll(scroll).Style(
+					s.Width(s.Fill), s.Height(s.Fill), s.Background(background),
+				).Children(func() {
+					ui.Box().Style(s.Width(s.Fill), s.Height(2000), s.Background(background))
+				})
+				scrim = a.mobileStatusScrim(scroll)
+			})
+		}, 390, 844)
+		t.Cleanup(tt.Close)
+		tt.SetInsets(top, 0, 0, 0)
+		tt.Frame()
+		tt.Frame()
+		return tt, scrim, scroll
+	}
+	scrollTo := func(t *testing.T, tt *ui.Tester, scroll *ui.ScrollState, y float32) {
+		t.Helper()
+		scroll.ScrollTo(0, y)
+		tt.Frame()
+		tt.Frame()
+		if got := scroll.Y(); got != y {
+			t.Fatalf("scrollY = %.1f, want %.1f", got, y)
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		page   pageKind
+		button string
+	}{
+		{"library", pageLibrary, "设置"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tt, scrim, scroll := render(t, tc.page, false)
+			rest := tt.Image()
+			base := rest.RGBAAt(20, 800)
+			if got := scrim.Bounds().H; got != mobileStatusScrimHeight(top) {
+				t.Fatalf("scrim height = %.1f, want %.1f", got, mobileStatusScrimHeight(top))
+			}
+			for _, y := range []int{4, int(top), int(top + 14), int(top + mobileStatusScrimFeather - 1)} {
+				if got := rest.RGBAAt(20, y); got != base {
+					t.Fatalf("unscrolled scrim changed pixel at y=%d: got %v, want %v", y, got, base)
+				}
+			}
+			if mobileStatusScrimOpacity(0) != 0 {
+				t.Fatal("scrim opacity at the top is not zero")
+			}
+			if mobileStatusScrimOpacity(scrollFull) != 1 {
+				t.Fatal("scrim opacity did not reach full strength")
+			}
+
+			scrollTo(t, tt, scroll, scrollMid)
+			mid := tt.Image().RGBAAt(20, 8)
+			if delta(mid, base) == 0 {
+				t.Fatal("scrim did not fade in while scrolling")
+			}
+			scrollTo(t, tt, scroll, scrollFull)
+			full := tt.Image()
+			fullTop := full.RGBAAt(20, 8)
+			if delta(fullTop, base) <= delta(mid, base) {
+				t.Fatal("scrim opacity did not ramp toward full strength")
+			}
+			feather := full.RGBAAt(20, int(top+mobileStatusScrimFeather/2))
+			if delta(feather, base) == 0 || delta(feather, base) >= delta(fullTop, base) {
+				t.Fatal("scrim feather did not fade toward transparent")
+			}
+			if got := full.RGBAAt(20, int(top+mobileStatusScrimFeather)); got != base {
+				t.Fatalf("scrolled scrim reached pixel below band: got %v, want %v", got, base)
+			}
+			tt.Advance(500 * time.Millisecond)
+			before := tt.Stats().Frames
+			tt.Advance(500 * time.Millisecond)
+			if frames := tt.Stats().Frames - before; frames != 0 {
+				t.Fatalf("idle scrim painted %d frames", frames)
+			}
+
+			actual := mobileBrowseFixture(tc.page)
+			actualTester := ui.NewTester(actual.view, 390, 844)
+			defer actualTester.Close()
+			actualTester.SetInsets(top, 0, 24, 0)
+			actualTester.Advance(time.Second)
+			actualTester.Frame()
+			button, ok := actualTester.Find(tc.button)
+			if !ok {
+				t.Fatalf("unscrolled header button %q was not rendered", tc.button)
+			}
+			img := actualTester.Image()
+			lo, hi := 255*3, 0
+			for y := int(button.Y); y < int(button.Y+button.H); y++ {
+				for x := int(button.X); x < int(button.X+button.W); x++ {
+					c := img.RGBAAt(x, y)
+					luma := int(c.R) + int(c.G) + int(c.B)
+					lo = min(lo, luma)
+					hi = max(hi, luma)
+				}
+			}
+			if actual.pageState().scroll.Y() != 0 || hi-lo < 400 {
+				t.Fatalf("unscrolled header button contrast %d..%d at scroll %.1f was obscured", lo, hi, actual.pageState().scroll.Y())
+			}
+		})
+	}
+	t.Run("persistent", func(t *testing.T) {
+		tt, scrim, _ := render(t, pageCharts, true)
+		rest := tt.Image()
+		base := rest.RGBAAt(20, 800)
+		if got := scrim.Bounds().H; got != mobileStatusScrimHeight(top) {
+			t.Fatalf("scrim height = %.1f, want %.1f", got, mobileStatusScrimHeight(top))
+		}
+		fullTop := rest.RGBAAt(20, 8)
+		if delta(fullTop, base) == 0 {
+			t.Fatal("persistent scrim did not show over content")
+		}
+		feather := rest.RGBAAt(20, int(top+mobileStatusScrimFeather/2))
+		if delta(feather, base) == 0 || delta(feather, base) >= delta(fullTop, base) {
+			t.Fatal("persistent scrim feather did not fade toward transparent")
+		}
+		if got := rest.RGBAAt(20, int(top+mobileStatusScrimFeather)); got != base {
+			t.Fatalf("persistent scrim reached pixel below band: got %v, want %v", got, base)
+		}
+		tt.Advance(500 * time.Millisecond)
+		before := tt.Stats().Frames
+		tt.Advance(500 * time.Millisecond)
+		if frames := tt.Stats().Frames - before; frames != 0 {
+			t.Fatalf("idle persistent scrim painted %d frames", frames)
+		}
+	})
+	t.Run("browse page", func(t *testing.T) {
+		actual := mobileBrowseFixture(pageCharts)
+		for len(actual.charts) < 30 {
+			c := actual.charts[len(actual.charts)%6]
+			c.ID += int64(len(actual.charts)) * 10
+			c.Name += "续"
+			actual.charts = append(actual.charts, c)
+		}
+		actualTester := ui.NewTester(actual.view, 390, 844)
+		defer actualTester.Close()
+		actualTester.SetInsets(top, 0, 24, 0)
+		actualTester.Advance(time.Second)
+		actualTester.Frame()
+		before := actualTester.Image().RGBAAt(20, 8)
+		scroll := actual.pageState().scroll
+		scroll.ScrollTo(0, 150)
+		actualTester.Frame()
+		actualTester.Frame()
+		after := actualTester.Image().RGBAAt(20, 8)
+		if delta(after, before) == 0 {
+			t.Fatalf("browse content did not scroll under the status scrim: scroll %.1f, before %v, after %v", scroll.Y(), before, after)
+		}
+	})
+	t.Run("hero page", func(t *testing.T) {
+		actual := likedLayoutApp()
+		actual.mobile = true
+		pl := *actual.playlists[7]
+		pl.ID, pl.SpecialType, pl.Name = 99, 0, "雨夜通勤歌单"
+		actual.playlists[99] = &pl
+		actual.route = route{page: pagePlaylist, id: 99}
+		actualTester := ui.NewTester(actual.view, 390, 844)
+		defer actualTester.Close()
+		actualTester.SetInsets(top, 0, 24, 0)
+		actualTester.Advance(time.Second)
+		actualTester.Frame()
+		before := actualTester.Image().RGBAAt(195, 8)
+		scroll := actual.pageState().tracks.scrollState()
+		scroll.ScrollTo(0, 200)
+		actualTester.Frame()
+		actualTester.Frame()
+		if delta(actualTester.Image().RGBAAt(195, 8), before) == 0 {
+			t.Fatalf("collection content did not scroll under the status scrim: scroll %.1f", scroll.Y())
+		}
+	})
+}
+
+// The player's dark backdrop asks for light system bar icons and restores the app's appearance on exit.
+func TestMobileSystemBarsFollowPlayer(t *testing.T) {
+	original := setSystemBarStyle
+	t.Cleanup(func() { setSystemBarStyle = original })
+	applied := mygo.BarStyle("")
+	setSystemBarStyle = func(style mygo.BarStyle) { applied = style }
+
+	a := queuePopupApp(2)
+	a.mobile = true
+	a.route = route{page: pageHome}
+	tt := ui.NewTester(a.view, 390, 844)
+	defer tt.Close()
+	tt.Advance(time.Second)
+	tt.Frame()
+	if applied != mygo.BarStyleAuto {
+		t.Fatalf("initial system bars style = %q, want auto", applied)
+	}
+	a.setNowPlaying(true)
+	tt.Advance(time.Second)
+	tt.Frame()
+	if applied != mygo.BarStyleLight {
+		t.Fatalf("player system bars style = %q, want light", applied)
+	}
+	a.setNowPlaying(false)
+	tt.Advance(time.Second)
+	tt.Frame()
+	if applied != mygo.BarStyleAuto {
+		t.Fatalf("restored system bars style = %q, want auto", applied)
+	}
+}
+
+// The mini player opens full playback and Back restores the original page.
+func TestMobilePlaybackNavigation(t *testing.T) {
+	a := queuePopupApp(9)
+	a.mobile = true
+	a.route = route{page: pageLibrary}
+	tt := ui.NewTester(a.view, 390, 800)
+	if err := tt.Click("正在播放"); err != nil || !a.nowPlaying {
+		t.Fatalf("open: %v", err)
+	}
+	tt.SetInsets(32, 0, 48, 0)
+	tt.Advance(time.Second)
+	if r, ok := tt.Find("歌词"); !ok || r.Y+r.H > 800-48 {
+		t.Fatalf("lyrics button under system bar: %v", r)
+	}
+	if r, ok := tt.Find("收起播放页"); !ok || r.Y < 32 {
+		t.Fatalf("dismiss target under status bar: %v", r)
+	}
+	tt.Key(0, ui.KeyBack)
+	tt.Advance(time.Second)
+	if a.nowPlaying || a.route.page != pageLibrary {
+		t.Fatal("back lost library")
+	}
+	if _, ok := tt.Find("播放列表"); ok {
+		t.Fatal("mini player exposed queue")
+	}
+	if err := tt.Click("播放"); err != nil || !a.pl.Loading() {
+		t.Fatalf("play: %v", err)
+	}
+	if err := tt.Click("暂停"); err != nil || a.pl.Playing() {
+		t.Fatalf("pause: %v", err)
+	}
+	r, _ := tt.Find("正在播放")
+	pt := r.Center()
+	tt.FingerDown(pt)
+	pt.X -= 80
+	tt.FingerMove(pt)
+	tt.FingerUp(pt)
+	tt.Advance(time.Second)
+	if a.pl.Current().ID != 2 {
+		t.Fatalf("next: track %d", a.pl.Current().ID)
+	}
+}
+
+// Reopening the player from the mini player keeps the last stage, lyrics or queue, instead of resetting to the cover.
+func TestMobilePlaybackRemembersStage(t *testing.T) {
+	for _, tc := range []struct {
+		name, open, content string
+	}{
+		{"lyrics", "歌词", "返回封面"},
+		{"queue", "播放列表", "接下来播放"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := queuePopupApp(3)
+			a.mobile = true
+			a.route = route{page: pageHome}
+			tt := ui.NewTester(a.view, 390, 844)
+			defer tt.Close()
+			tt.Advance(time.Second)
+			if err := tt.Click("正在播放"); err != nil {
+				t.Fatalf("open player: %v", err)
+			}
+			tt.Advance(time.Second)
+			if err := tt.Click(tc.open); err != nil {
+				t.Fatalf("show %s: %v", tc.name, err)
+			}
+			tt.Advance(time.Second)
+			if _, ok := tt.Find(tc.content); !ok {
+				t.Fatalf("%s view did not open", tc.name)
+			}
+			tt.Key(0, ui.KeyBack)
+			tt.Advance(time.Second)
+			if a.nowPlaying {
+				t.Fatal("back did not close player")
+			}
+			if err := tt.Click("正在播放"); err != nil {
+				t.Fatalf("reopen player: %v", err)
+			}
+			tt.Advance(time.Second)
+			if _, ok := tt.Find(tc.content); !ok {
+				t.Fatalf("reopened player lost the %s view", tc.name)
+			}
+			if _, ok := tt.Find("查看歌词"); ok {
+				t.Fatal("reopened player showed the cover")
+			}
+		})
+	}
+}
+
+// Horizontal swipes change songs without opening playback, even with reduced motion.
+func TestMobileMiniSwipe(t *testing.T) {
+	for _, reduced := range []bool{false, true} {
+		a := queuePopupApp(3)
+		a.mobile = true
+		a.route = route{page: pageLibrary}
+		tt := ui.NewTester(a.view, 390, 844)
+		tt.SetReduceMotion(reduced)
+		for _, step := range []struct {
+			dx, dy float32
+			want   int64
+		}{{-80, 0, 2}, {80, 0, 1}, {-24, 0, 1}, {1, -60, 1}} {
+			r, _ := tt.Find("正在播放")
+			pt := r.Center()
+			tt.FingerDown(pt)
+			pt.X += step.dx
+			pt.Y += step.dy
+			tt.FingerMove(pt)
+			tt.Advance(120 * time.Millisecond)
+			tt.FingerUp(pt)
+			tt.Advance(time.Second)
+			if a.nowPlaying || a.pl.Current().ID != step.want {
+				t.Fatalf("drag %+v: open=%v track=%d", step, a.nowPlaying, a.pl.Current().ID)
+			}
+		}
+		if err := tt.Click("正在播放"); err != nil || !a.nowPlaying {
+			t.Fatalf("tap after drag: %v", err)
+		}
+	}
+}
+
+// A quick flick switches early, while a single song resists even a long drag.
+func TestMobileMiniFlick(t *testing.T) {
+	for _, n := range []int{1, 3} {
+		a := queuePopupApp(n)
+		a.mobile = true
+		tt := ui.NewTester(a.view, 390, 844)
+		r, _ := tt.Find("正在播放")
+		pt := r.Center()
+		tt.FingerDown(pt)
+		for range 2 {
+			// FingerMove advances the tester clock on its own.
+			pt.X -= 16
+			if n == 1 {
+				pt.X -= 24
+			}
+			tt.FingerMove(pt)
+		}
+		tt.FingerUp(pt)
+		tt.Advance(time.Second)
+		if a.nowPlaying || a.pl.Current().ID != int64(min(n, 2)) || n == 1 && a.pl.Loading() {
+			t.Fatalf("queue %d: open=%v track=%d loading=%v", n, a.nowPlaying, a.pl.Current().ID, a.pl.Loading())
+		}
+	}
+}
+
+// The floating dock leaves the gap and side margins interactive for the page beneath it.
+func TestMobileDockGaps(t *testing.T) {
+	a := queuePopupApp(2)
+	a.mobile = true
+	taps := 0
+	tt := ui.NewTester(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+			ui.ButtonBase().Style(s.Width(s.Fill), s.Height(s.Fill)).OnClick(func() { taps++ })
+			a.mobileDock(ui.NewSignal(0))
+		})
+	}, 390, 844)
+	for _, pt := range []ui.Point{{X: 180, Y: 772}, {X: 6, Y: 808}, {X: 6, Y: 743}} {
+		tt.FingerDown(pt)
+		tt.FingerUp(pt)
+	}
+	if taps != 3 {
+		t.Fatalf("page got %d taps", taps)
+	}
+}
+
+// The final playlist can scroll above the dock when the mini player appears.
+func TestMobileDockClearance(t *testing.T) {
+	a := mobileBrowseFixture(pageLibrary)
+	tt := ui.NewTester(a.view, 390, 560)
+	for _, label := range []string{"首页", "正在播放"} {
+		if label == "正在播放" {
+			a.pl.Cue(a.daily)
+			a.refreshView()
+			tt.Frame()
+		}
+		a.pageState().scroll.ScrollTo(0, 10000)
+		tt.Frame()
+		tt.Advance(time.Second)
+		end, found := tt.Find("日本榜")
+		dock, ok := tt.Find(label)
+		if !found || !ok || end.Y+end.H > dock.Y-8 {
+			t.Fatalf("last playlist %v, dock %v", end, dock)
+		}
+	}
+}
+
+// The single-row dock centers the three-tab nav when idle and places the compact player beside it when a track is cued.
+func TestMobileDockSingleRow(t *testing.T) {
+	a := mobileBrowseFixture(pageHome)
+	tt := ui.NewTester(a.view, 390, 844)
+	defer tt.Close()
+	tt.Advance(time.Second)
+	home, okHome := tt.Find("首页")
+	search, okSearch := tt.Find("搜索")
+	library, okLibrary := tt.Find("我的")
+	if !okHome || !okSearch || !okLibrary || home.Y+home.H/2 != search.Y+search.H/2 || search.Y+search.H/2 != library.Y+library.H/2 {
+		t.Fatalf("idle nav tabs not on one row: home %v (%v), search %v (%v), library %v (%v)", home, okHome, search, okSearch, library, okLibrary)
+	}
+	if center := (home.X + library.X + library.W) / 2; abs32(center-195) > 1 {
+		t.Fatalf("idle nav center %.1f, want 195", center)
+	}
+	if width := library.X + library.W - home.X; width < 230 {
+		t.Fatalf("idle nav did not expand: width %.1f", width)
+	}
+	if _, ok := tt.Find("正在播放"); ok {
+		t.Fatal("idle dock showed the mini player")
+	}
+
+	a.pl.Cue(a.daily)
+	a.refreshView()
+	tt.Frame()
+	tt.Advance(time.Second)
+	home, okHome = tt.Find("首页")
+	search, okSearch = tt.Find("搜索")
+	mini, okMini := tt.Find("正在播放")
+	if !okHome || !okSearch || !okMini {
+		t.Fatalf("cued dock missing nav or mini player: nav %v, search %v, mini %v", okHome, okSearch, okMini)
+	}
+	if home.Y+home.H/2 != mini.Y+mini.H/2 {
+		t.Fatalf("nav and mini player not on the same row: nav %v, mini %v", home, mini)
+	}
+	library, _ = tt.Find("我的")
+	if library.X+library.W > mini.X {
+		t.Fatalf("mini player overlaps the nav pill: nav %v, mini %v", library, mini)
+	}
+	if width := library.X + library.W - home.X; width > 180 {
+		t.Fatalf("playing nav did not contract: width %.1f", width)
+	}
+	if _, ok := tt.Find("下一首"); ok {
+		t.Fatal("mini player still exposed a separate next button")
+	}
+}
+
+// Cued playback morphs the wide idle dock into the compact dock instead of replacing it in one frame.
+func TestMobileDockMorph(t *testing.T) {
+	a := mobileBrowseFixture(pageHome)
+	tt := ui.NewTester(a.view, 390, 844)
+	defer tt.Close()
+	tt.Advance(time.Second)
+	a.pl.Cue(a.daily)
+	a.refreshView()
+	tt.Frame()
+	tt.Advance(120 * time.Millisecond)
+	tt.Frame()
+	home, okHome := tt.Find("首页")
+	library, okLibrary := tt.Find("我的")
+	_, okMini := tt.Find("正在播放")
+	if !okHome || !okLibrary || !okMini {
+		t.Fatalf("morph frame missing dock elements: home %v, library %v, mini %v", okHome, okLibrary, okMini)
+	}
+	width := library.X + library.W - home.X
+	if width <= 160 || width >= 230 {
+		t.Fatalf("dock did not use an intermediate width during morph: %.1f", width)
+	}
+}
+
+// The bottom dock's search tab opens search as a root page without a back button,
+// and the Home tab returns from search results.
+func TestMobileHomeSearchNavigation(t *testing.T) {
+	a := mobileBrowseFixture(pageHome)
+	a.searches[route{page: pageSearch, query: "MyGO", kind: qqmusic.SearchSongs}] = &searchData{page: paged{loaded: true}}
+	a.searches[route{page: pageSearch, query: "MyGO", kind: searchMine}] = &searchData{page: paged{loaded: true}}
+	tt := ui.NewTester(a.view, 390, 844)
+	defer tt.Close()
+	tt.Advance(time.Second)
+	if err := tt.Click("搜索"); err != nil {
+		t.Fatalf("open search: %v", err)
+	}
+	if a.route.page != pageSearch || a.route.query != "" || len(a.history) != 0 || a.root().page != pageSearch {
+		t.Fatalf("search did not open as a root tab: route %v, root %v, history %v", a.route, a.root(), a.history)
+	}
+	if _, ok := tt.Find("返回"); ok {
+		t.Fatal("search root tab showed a back button")
+	}
+	a.search("MyGO")
+	tt.Advance(time.Second)
+	if a.route.page != pageSearch || a.route.query != "MyGO" || len(a.history) != 0 {
+		t.Fatalf("submitting search left the search tab: route %v, history %v", a.route, a.history)
+	}
+	if _, ok := tt.Find("返回"); ok {
+		t.Fatal("search results showed a back button")
+	}
+	if err := tt.Click("首页"); err != nil {
+		t.Fatalf("return home: %v", err)
+	}
+	if a.route.page != pageHome || len(a.history) != 0 {
+		t.Fatalf("home tab returned to %v (history %v)", a.route, a.history)
+	}
+}
+
+// Tapping bottom dock tabs plays selection haptics as it switches root pages.
+func TestMobileDockHaptics(t *testing.T) {
+	original := mobileTabHaptic
+	t.Cleanup(func() { mobileTabHaptic = original })
+	played := 0
+	mobileTabHaptic = func() { played++ }
+	a := mobileBrowseFixture(pageHome)
+	a.searches[route{page: pageSearch, query: "MyGO", kind: qqmusic.SearchSongs}] = &searchData{page: paged{loaded: true}}
+	tt := ui.NewTester(a.view, 390, 844)
+	defer tt.Close()
+	tt.Advance(time.Second)
+	if err := tt.Click("首页"); err != nil {
+		t.Fatalf("tap selected home tab: %v", err)
+	}
+	if played != 1 || a.root().page != pageHome {
+		t.Fatalf("selected home tab: haptics %d, root %v", played, a.root())
+	}
+	if err := tt.Click("搜索"); err != nil {
+		t.Fatalf("open search: %v", err)
+	}
+	if played != 2 || a.root().page != pageSearch {
+		t.Fatalf("search tab: haptics %d, root %v", played, a.root())
+	}
+	if err := tt.Click("我的"); err != nil {
+		t.Fatalf("open library: %v", err)
+	}
+	if played != 3 || a.root().page != pageLibrary {
+		t.Fatalf("library tab: haptics %d, root %v", played, a.root())
+	}
+}
+
+// Pressing a dock tab previews it without navigating, and cancelling returns the lens to rest.
+func TestMobileDockPressCancel(t *testing.T) {
+	a := queuePopupApp(3)
+	a.mobile = true
+	a.route = route{page: pageHome}
+	tt := ui.NewTester(a.view, 390, 844)
+	defer tt.Close()
+	tt.Advance(time.Second)
+	search, ok := tt.Find("搜索")
+	if !ok {
+		t.Fatal("missing search tab")
+	}
+	tt.FingerDown(search.Center())
+	tt.Advance(120 * time.Millisecond)
+	if a.route.page != pageHome {
+		t.Fatalf("press navigated before release: %v", a.route.page)
+	}
+	before := tt.Stats().Frames
+	tt.Advance(80 * time.Millisecond)
+	if tt.Stats().Frames == before {
+		t.Fatal("press preview did not animate")
+	}
+	tt.FingerCancel()
+	tt.Advance(80 * time.Millisecond)
+	if a.route.page != pageHome {
+		t.Fatalf("cancel navigated to %v", a.route.page)
+	}
+	tt.Advance(time.Second)
+	before = tt.Stats().Frames
+	tt.Advance(500 * time.Millisecond)
+	if frames := tt.Stats().Frames - before; frames != 0 {
+		t.Fatalf("cancelled press painted %d idle frames", frames)
+	}
+}
+
+// Arrow keys move the dock selection and keyboard focus together, with tab-list semantics.
+func TestMobileDockKeyboardNavigation(t *testing.T) {
+	a := mobileBrowseFixture(pageHome)
+	tt := ui.NewTester(a.view, 390, 844)
+	defer tt.Close()
+	tt.Advance(time.Second)
+	if _, ok := tt.AccessByRole(ui.RoleTabList, "底部导航"); !ok {
+		t.Fatal("dock does not expose a tab list")
+	}
+	home, ok := tt.AccessByRole(ui.RoleTab, "首页")
+	if !ok || !home.Selected {
+		t.Fatalf("home tab is not the selected tab: %+v, found %v", home, ok)
+	}
+	if err := tt.Focus("首页"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Key(0, ui.KeyRight)
+	tt.Advance(time.Second)
+	if a.root().page != pageSearch || !tt.Focused("搜索") {
+		t.Fatalf("right arrow selected %v, focus search %v", a.root().page, tt.Focused("搜索"))
+	}
+	search, ok := tt.AccessByRole(ui.RoleTab, "搜索")
+	if !ok || !search.Selected {
+		t.Fatalf("search tab did not become selected: %+v, found %v", search, ok)
+	}
+	tt.Key(0, ui.KeyEnd)
+	tt.Advance(time.Second)
+	if a.root().page != pageLibrary || !tt.Focused("我的") {
+		t.Fatalf("end selected %v, focus library %v", a.root().page, tt.Focused("我的"))
+	}
+	tt.Key(0, ui.KeyHome)
+	tt.Advance(time.Second)
+	if a.root().page != pageHome || !tt.Focused("首页") {
+		t.Fatalf("home selected %v, focus home %v", a.root().page, tt.Focused("首页"))
+	}
+	tt.Key(0, ui.KeyLeft)
+	tt.Advance(time.Second)
+	if a.root().page != pageLibrary || !tt.Focused("我的") {
+		t.Fatalf("left arrow wrapped to %v, focus library %v", a.root().page, tt.Focused("我的"))
+	}
+}
+
+// The dock press light stays under the touch point while the clear lens arrives.
+func TestMobileDockPressLightAnchor(t *testing.T) {
+	touch := mobileDockPressPoint(ui.PointerEvent{X: 39, Y: 22}, 1, 52, 44)
+	arrived := mobileDockLensLight(touch, 1, 0, 0, 52, 44)
+	if abs32(arrived.X-.75) > .001 || abs32(arrived.Y-.5) > .001 {
+		t.Fatalf("light arrived at %.3f, %.3f; want .750, .500", arrived.X, arrived.Y)
+	}
+	if departing := mobileDockLensLight(touch, 0, 0, 0, 52, 44); departing.X != .86 {
+		t.Fatalf("light departing from a cell away lands at %.3f; want the leading edge .860", departing.X)
+	}
+}
+
+// Reduced motion presents a pressed dock tab immediately and leaves no animation frames pending.
+func TestMobileDockPressReducedMotion(t *testing.T) {
+	a := queuePopupApp(3)
+	a.mobile = true
+	a.route = route{page: pageHome}
+	tt := ui.NewTester(a.view, 390, 844)
+	defer tt.Close()
+	tt.SetReduceMotion(true)
+	tt.Advance(time.Second)
+	search, ok := tt.Find("搜索")
+	if !ok {
+		t.Fatal("missing search tab")
+	}
+	tt.FingerDown(search.Center())
+	before := tt.Stats().Frames
+	tt.Advance(200 * time.Millisecond)
+	if frames := tt.Stats().Frames - before; frames != 0 {
+		t.Fatalf("reduced-motion press painted %d frames", frames)
+	}
+	tt.FingerCancel()
+	before = tt.Stats().Frames
+	tt.Advance(200 * time.Millisecond)
+	if frames := tt.Stats().Frames - before; frames != 0 {
+		t.Fatalf("reduced-motion cancel painted %d frames", frames)
+	}
+}
+
+// Tapping either player icon again restores the cover, including after switching modes.
+func TestMobilePlayerModes(t *testing.T) {
+	a := queuePopupApp(9)
+	a.mobile = true
+	mode := ui.NewSignal(0)
+	tt := ui.NewTester(func() { a.mobilePlayer(mode, ui.NewAnimated(1, playerSpring)) }, 370, 824)
+	tt.SetInsets(32, 0, 24, 0)
+	for _, step := range []struct {
+		label string
+		want  int
+	}{{"歌词", 1}, {"播放列表", 2}, {"播放列表", 0}, {"歌词", 1}, {"歌词", 0}} {
+		if err := tt.Click(step.label); err != nil {
+			t.Fatal(err)
+		}
+		tt.Advance(time.Second)
+		if mode.Peek() != step.want {
+			t.Fatalf("%s: mode %d, want %d", step.label, mode.Peek(), step.want)
+		}
+		if os.Getenv("NM_FRAMES") != "" && step.want != 1 {
+			saveSettingsFrame(t, "player-"+strconv.Itoa(step.want)+".png", tt)
+		}
+	}
+}
+
+// Cover taps and drags switch views, while a short pull on the player snaps back.
+func TestMobilePlayerGestures(t *testing.T) {
+	a := queuePopupApp(9)
+	a.mobile = true
+	a.route = route{page: pageLibrary}
+	tt := ui.NewTester(a.view, 390, 844)
+	tt.SetInsets(32, 0, 24, 0)
+	point := func(label string) ui.Point {
+		t.Helper()
+		r, ok := tt.Find(label)
+		if !ok {
+			t.Fatalf("missing %s", label)
+		}
+		return r.Center()
+	}
+	touch := func(label string, dy float32) {
+		t.Helper()
+		pt := point(label)
+		tt.FingerDown(pt)
+		if dy != 0 {
+			pt.Y += dy
+			tt.FingerMove(pt)
+			tt.Advance(32 * time.Millisecond)
+		}
+		tt.FingerUp(pt)
+		if os.Getenv("NM_FRAMES") != "" && dy == 0 && (label == "查看歌词" || label == "正在播放") {
+			tt.Advance(80 * time.Millisecond)
+			saveSettingsFrame(t, "transition-"+label+".png", tt)
+		}
+		tt.Advance(time.Second)
+	}
+	touch("正在播放", 0)
+	touch("查看歌词", 0)
+	touch("返回封面", 0)
+	touch("查看歌词", -90)
+	touch("返回封面", 100)
+	touch("播放列表", 0)
+	touch("返回封面", 0)
+	point("查看歌词")
+	touch("收起播放页", 25)
+	if !a.nowPlaying {
+		t.Fatal("short pull closed the player")
+	}
+	touch("收起播放页", 120)
+	if a.nowPlaying || a.route.page != pageLibrary {
+		t.Fatal("pull did not return to library")
+	}
+}
+
+// A song's bottom sheet can drill down into copy actions and dismiss without navigating.
+func TestMobileSongSheet(t *testing.T) {
+	a := catalogApp()
+	a.mobile = true
+	a.route = route{page: pageDaily}
+	a.daily = a.artists[7].profile.Songs
+	a.profile = &qqmusic.Profile{UserID: 1}
+	tt := ui.NewTester(a.view, 390, 800)
+	tt.SetInsets(32, 0, 24, 0)
+	if err := tt.Click("歌曲操作"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(time.Second)
+	if os.Getenv("NM_FRAMES") != "" {
+		saveSettingsFrame(t, "mobile-actions.png", tt)
+	}
+	if err := tt.Click("复制"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(time.Second)
+	if tt.HasText("复制链接") {
+		t.Fatal("song sheet still offered copying a song link")
+	}
+	if os.Getenv("NM_FRAMES") != "" {
+		saveSettingsFrame(t, "mobile-copy.png", tt)
+	}
+	tt.Key(0, ui.KeyEscape)
+	if a.songSheet.Peek() != nil || a.route.page != pageDaily {
+		t.Fatal("sheet remained open or changed page")
+	}
+}
+
+// Dragging the sheet handle down dismisses the sheet, while a short pull springs back.
+func TestMobileSongSheetDragHandle(t *testing.T) {
+	a := catalogApp()
+	a.mobile = true
+	a.route = route{page: pageDaily}
+	a.daily = a.artists[7].profile.Songs
+	tt := ui.NewTester(a.view, 390, 800)
+	tt.SetInsets(32, 0, 24, 0)
+	a.mobileSongMenu(&a.daily[0])
+	tt.Advance(time.Second)
+
+	handle, ok := tt.Find("下滑关闭")
+	if !ok {
+		t.Fatal("bottom sheet has no drag handle")
+	}
+	from := handle.Center()
+	short := ui.Point{X: from.X, Y: from.Y + 30}
+	tt.FingerDown(from)
+	tt.FingerMove(short)
+	tt.FingerUp(short)
+	tt.Advance(time.Second)
+	if a.songSheet.Peek() == nil {
+		t.Fatal("short pull dismissed the sheet")
+	}
+
+	long := ui.Point{X: from.X, Y: from.Y + 90}
+	tt.FingerDown(from)
+	tt.FingerMove(long)
+	tt.FingerUp(long)
+	tt.Advance(time.Second)
+	if a.songSheet.Peek() != nil {
+		t.Fatal("pulling the handle down did not dismiss the sheet")
+	}
+}
+
+// On short displays the last song action remains reachable by scrolling the sheet.
+func TestMobileSongSheetScroll(t *testing.T) {
+	a := catalogApp()
+	a.mobile = true
+	a.profile = &qqmusic.Profile{UserID: 1}
+	a.route = route{page: pageDaily}
+	a.daily = a.artists[7].profile.Songs
+	tt := ui.NewTester(a.view, 640, 360)
+	tt.SetInsets(20, 0, 24, 0)
+	a.mobileSongMenu(&a.daily[0])
+	tt.Advance(time.Second)
+	pt := ui.Point{X: 200, Y: 300}
+	tt.FingerDown(pt)
+	pt.Y = 110
+	tt.FingerMove(pt)
+	tt.FingerUp(pt)
+	tt.Advance(time.Second)
+	if err := tt.Click("添加到歌单"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(time.Second)
+	if _, ok := tt.Find("新建歌单"); !ok {
+		t.Fatal("could not reach the playlist submenu")
+	}
+}
+
+// Tapping the heart in the mobile song sheet header toggles like without dismissing the sheet.
+func TestMobileSongSheetLikeButton(t *testing.T) {
+	calls := make(chan bool, 4)
+	likeSong = func(id int64, like bool) error {
+		calls <- like
+		return nil
+	}
+	defer func() { likeSong = qqmusic.Like }()
+
+	a := catalogApp()
+	a.mobile = true
+	a.route = route{page: pageDaily}
+	a.daily = a.artists[7].profile.Songs
+	tt := ui.NewTester(a.view, 390, 800)
+	defer tt.Close()
+	tt.SetInsets(32, 0, 24, 0)
+
+	// Signed-out listeners do not see the like button in the song sheet header.
+	a.mobileSongMenu(&a.daily[0])
+	tt.Advance(time.Second)
+	if _, ok := tt.Find("喜欢"); ok {
+		t.Fatal("signed-out song sheet showed a like button")
+	}
+
+	// Sign in and reopen the sheet: tapping the heart toggles like in place.
+	a.songSheet.Set(nil)
+	tt.Advance(time.Second)
+	a.profile = &qqmusic.Profile{UserID: 1}
+	a.mobileSongMenu(&a.daily[0])
+	tt.Advance(time.Second)
+
+	if err := tt.Click("喜欢"); err != nil {
+		t.Fatal(err)
+	}
+	if !wait(t, calls, "like song request") {
+		t.Fatal("expected like=true request")
+	}
+	tt.Advance(time.Second)
+	if !a.isLiked(&a.daily[0]) {
+		t.Fatal("song was not marked liked")
+	}
+	if a.songSheet.Peek() == nil {
+		t.Fatal("tapping like dismissed the song sheet")
+	}
+	if err := tt.Click("取消喜欢"); err != nil {
+		t.Fatal(err)
+	}
+	if wait(t, calls, "unlike song request") {
+		t.Fatal("expected like=false request")
+	}
+	tt.Advance(time.Second)
+	if a.isLiked(&a.daily[0]) {
+		t.Fatal("song remained liked after tapping unlike")
+	}
+	if a.songSheet.Peek() == nil {
+		t.Fatal("tapping unlike dismissed the song sheet")
+	}
+}
+
+// Taps on labels and empty space must not open a menu or change the switch.
+func TestMobileSettingsTouch(t *testing.T) {
+	original := setThemeSource
+	t.Cleanup(func() { setThemeSource = original })
+	setThemeSource = func(mygo.ThemeSource) {}
+	a := catalogApp()
+	a.mobile = true
+	a.route = route{page: pageSettings}
+	a.history = append(a.history, route{page: pageLibrary})
+	tt := ui.NewTester(a.view, 390, 800)
+	tt.SetInsets(28, 0, 24, 0)
+	tap := func(label string) {
+		t.Helper()
+		r, ok := tt.Find(label)
+		if !ok {
+			t.Fatalf("missing %s", label)
+		}
+		pt := ui.Point{X: r.X + 24, Y: r.Y + r.H/2}
+		tt.FingerDown(pt)
+		tt.FingerUp(pt)
+		tt.Advance(time.Second)
+	}
+	checkPassive := func(label string) {
+		t.Helper()
+		fadeBefore := a.settings.PlaybackFade
+		r, ok := tt.Find(label)
+		if !ok {
+			t.Fatalf("missing %s", label)
+		}
+		for _, x := range []float32{44, 188} {
+			pt := ui.Point{X: x, Y: r.Y + r.H/2}
+			tt.FingerDown(pt)
+			tt.FingerUp(pt)
+			tt.Advance(time.Second)
+			if _, ok := tt.Find("浅色"); ok || a.settings.PlaybackFade != fadeBefore {
+				t.Fatalf("tap at %v triggered %s", pt, label)
+			}
+		}
+	}
+	checkPassive("选择外观")
+	tap("选择外观")
+	if os.Getenv("NM_FRAMES") != "" {
+		saveSettingsFrame(t, "appearance.png", tt)
+	}
+	tap("深色")
+	tt.SetDark(true)
+	if a.settings.Appearance != "dark" {
+		t.Fatal("theme not changed")
+	}
+	fade := a.settings.PlaybackFade
+	checkPassive("切换播放操作淡入淡出")
+	tap("切换播放操作淡入淡出")
+	if a.settings.PlaybackFade == fade {
+		t.Fatal("tapping the switch did not toggle fade")
+	}
+	quality := a.settings.Quality
+	tap("选择播放音质")
+	a.refreshView()
+	tt.Frame()
+	if _, ok := tt.Find("无损（FLAC）"); !ok {
+		t.Fatal("a background refresh dismissed the picker")
+	}
+	if os.Getenv("NM_FRAMES") != "" {
+		saveSettingsFrame(t, "quality.png", tt)
+	}
+	tt.Key(0, ui.KeyBack)
+	tt.Advance(time.Second)
+	if _, ok := tt.Find("无损（FLAC）"); ok || a.route.page != pageSettings || a.settings.Quality != quality {
+		t.Fatal("Back should only dismiss the menu")
+	}
+	tap("选择播放音质")
+	tap("无损（FLAC）")
+	if _, ok := tt.Find("Hi-Res（FLAC）"); ok || a.settings.Quality != "lossless" {
+		t.Fatal("quality not changed")
+	}
+	if a.settings.DownloadQuality != "" {
+		t.Fatal("changing playback quality also set download quality")
+	}
+	tap("选择下载音质")
+	tap("标准（128k）")
+	if a.settings.DownloadQuality != "standard" || a.settings.Quality != "lossless" {
+		t.Fatalf("download quality = %q, playback quality = %q", a.settings.DownloadQuality, a.settings.Quality)
+	}
+}
+
+// The mobile settings switch toggles the shared flow backdrop choice.
+func TestMobileSettingsBackdropSwitch(t *testing.T) {
+	a := catalogApp()
+	a.mobile = true
+	a.route = route{page: pageSettings}
+	tt := ui.NewTester(a.view, 390, 800)
+	tt.Advance(time.Second)
+	if _, ok := tt.Find("动态背景"); !ok {
+		t.Fatal("missing backdrop setting")
+	}
+	if err := tt.Click("切换动态背景"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if a.settings.backdropStyle() != backdropFlow {
+		t.Fatalf("backdrop = %q after turning flow on", a.settings.backdropStyle())
+	}
+	if err := tt.Click("切换动态背景"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if a.settings.backdropStyle() != backdropFrosted {
+		t.Fatalf("backdrop = %q after turning flow off", a.settings.backdropStyle())
+	}
+}
+
+// The mobile dock uses liquid glass by default and persists the frosted-glass choice.
+func TestMobileSettingsGlassStyle(t *testing.T) {
+	a := catalogApp()
+	a.mobile = true
+	a.route = route{page: pageSettings}
+	a.settings.path = filepath.Join(t.TempDir(), "settings.json")
+	tt := ui.NewTester(a.view, 390, 800)
+	tt.Advance(time.Second)
+	if a.settings.mobileGlassStyle() != mobileGlassLiquid {
+		t.Fatalf("default mobile glass style = %q, want %q", a.settings.mobileGlassStyle(), mobileGlassLiquid)
+	}
+	if err := tt.Click("选择底部玻璃"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("磨砂玻璃"); err != nil {
+		t.Fatal(err)
+	}
+	if got := a.settings.mobileGlassStyle(); got != mobileGlassFrosted {
+		t.Fatalf("selected mobile glass style = %q, want %q", got, mobileGlassFrosted)
+	}
+	b, err := os.ReadFile(a.settings.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored := defaultSettings()
+	if err := json.Unmarshal(b, &restored); err != nil {
+		t.Fatal(err)
+	}
+	if got := restored.mobileGlassStyle(); got != mobileGlassFrosted {
+		t.Fatalf("restored mobile glass style = %q, want %q", got, mobileGlassFrosted)
+	}
+}
+
+// Back cancels sign-out and only confirmation ends the session in settings.
+func TestMobileSettingsSignOut(t *testing.T) {
+	original := logout
+	t.Cleanup(func() { logout = original })
+	calls := 0
+	logout = func() { calls++ }
+	a := newTestApp()
+	a.settings = defaultSettings()
+	profile := &qqmusic.Profile{UserID: 1, Nickname: "Amamiya"}
+	a.profile = profile
+	a.mobile = true
+	a.route = route{page: pageLibrary}
+	tt := ui.NewTester(a.view, 360, 740)
+	tt.SetInsets(24, 0, 20, 0)
+	click := func(label string) {
+		t.Helper()
+		if err := tt.Click(label); err != nil {
+			t.Fatal(err)
+		}
+		tt.Advance(time.Second)
+	}
+	click("设置")
+	account, ok := tt.Find("退出登录")
+	appearance, found := tt.Find("选择外观")
+	if !ok || !found || account.Y < 0 || account.Y >= appearance.Y {
+		t.Fatal("account should be above appearance on entry")
+	}
+	tt.Frame()
+	if os.Getenv("NM_FRAMES") != "" {
+		saveSettingsFrame(t, "mobile-account.png", tt)
+	}
+	click("退出登录")
+	tt.Key(0, ui.KeyBack)
+	tt.Advance(time.Second)
+	if a.signOutOpen || calls != 0 || a.profile != profile || a.route.page != pageSettings {
+		t.Fatal("Back should cancel sign-out and stay in settings")
+	}
+	click("退出登录")
+	click("确认退出")
+	if a.signOutOpen || calls != 1 || a.profile != nil || a.route.page != pageSettings {
+		t.Fatal("confirmation should sign out once and stay in settings")
+	}
+}
+
+// Clearing songs requires explicit confirmation even when Android Back dismisses the dialog.
+func TestMobileSettingsClearCache(t *testing.T) {
+	a := catalogApp()
+	a.mobile = true
+	a.route = route{page: pageSettings}
+	a.profile = &qqmusic.Profile{UserID: 1, Nickname: "Amamiya"}
+	a.pl.Cache = player.NewCache(t.TempDir(), 64<<20)
+	a.cacheUsed = 32 << 20
+	done := make(chan func(), 1)
+	a.postFn = func(fn func()) { done <- fn }
+	tt := ui.NewTester(a.view, 390, 844)
+	tt.Advance(time.Second)
+	a.pageState().scroll.ScrollTo(0, 520)
+	tt.Frame()
+	saveSettingsFrame(t, "mobile-settings.png", tt)
+	checkDisabled := func() {
+		t.Helper()
+		a.refreshView()
+		tt.Frame()
+		r, ok := tt.Find("清除缓存")
+		if !ok {
+			t.Fatal("missing cache control")
+		}
+		tt.FingerDown(r.Center())
+		tt.FingerUp(r.Center())
+		if _, open := tt.Find("确认清除"); open {
+			t.Fatal("disabled control opened confirmation")
+		}
+	}
+	a.cacheMoving = true
+	checkDisabled()
+	a.cacheMoving = false
+	a.refreshView()
+	tt.Frame()
+	click := func(label string) {
+		t.Helper()
+		if err := tt.Click(label); err != nil {
+			t.Fatal(err)
+		}
+		tt.Advance(time.Second)
+	}
+	for _, dismiss := range []string{"取消", "返回", "确认清除"} {
+		click("清除缓存")
+		if _, ok := tt.Find("确认清除"); !ok || a.cacheUsed != 32<<20 {
+			t.Fatal("expected confirmation before clearing")
+		}
+		if dismiss == "返回" {
+			saveSettingsFrame(t, "mobile-clear-cache.png", tt)
+			tt.Key(0, ui.KeyBack)
+			tt.Advance(time.Second)
+		} else {
+			click(dismiss)
+		}
+		if _, ok := tt.Find("确认清除"); ok || a.route.page != pageSettings {
+			t.Fatal("dialog should close in settings")
+		}
+		if dismiss != "确认清除" && a.cacheUsed != 32<<20 {
+			t.Fatal("dismissal cleared the cache")
+		}
+	}
+	if a.cacheUsed != 0 {
+		t.Fatal("confirmation did not clear cache")
+	}
+	select {
+	case finish := <-done:
+		finish()
+	case <-time.After(5 * time.Second):
+		t.Fatal("cache clear did not finish")
+	}
+	checkDisabled()
+}
+
+// Mobile settings can check for updates into the update sheet, toggle auto-check, and open issue feedback.
+func TestMobileSettingsAbout(t *testing.T) {
+	origCheck, origOS, origVersion, origDownload, origInstall := mobileUpdaterCheck, mobileUpdateOS, mobileUpdateVersion, mobileDownloadAPK, mobileInstallAPK
+	t.Cleanup(func() {
+		mobileUpdaterCheck, mobileUpdateOS, mobileUpdateVersion, mobileDownloadAPK, mobileInstallAPK = origCheck, origOS, origVersion, origDownload, origInstall
+	})
+	mobileUpdateOS = func() string { return "android" }
+	mobileUpdateVersion = func() string { return "0.8.0" }
+	checks := 0
+	mobileUpdaterCheck = func(context.Context) (*updateRelease, error) {
+		checks++
+		return &updateRelease{
+			Version:     "9.9.9",
+			Notes:       "- 新增移动端在线更新体验",
+			ReleaseURL:  "https://github.com/Amamiya23/Lilt/releases/tag/v9.9.9",
+			DownloadURL: "https://github.com/Amamiya23/Lilt/releases/download/v9.9.9/lilt-9.9.9-android-arm64.apk",
+			Size:        18 << 20,
+		}, nil
+	}
+	mobileDownloadAPK = func(_ context.Context, _ *updateRelease, progress func(int64, int64)) (string, error) {
+		progress(18<<20, 18<<20)
+		return "/tmp/lilt-9.9.9.apk", nil
+	}
+	installed := 0
+	mobileInstallAPK = func(string) error {
+		installed++
+		return nil
+	}
+
+	a := catalogApp()
+	a.mobile = true
+	a.history = append(a.history, route{page: pageLibrary})
+	a.route = route{page: pageSettings}
+	posted := captureUpdatePosts(a)
+	tt := ui.NewTester(a.view, 390, 844)
+	defer tt.Close()
+	tt.Advance(time.Second)
+	tt.Frame()
+	tt.Scroll(ui.Point{X: 195, Y: 600}, 0, 3000)
+	tt.Advance(time.Second)
+	tt.Frame()
+
+	if err := tt.Click("检查更新"); err != nil {
+		t.Fatal(err)
+	}
+	runUpdatePost(t, posted)
+	tt.Advance(time.Second)
+	tt.Frame()
+	if checks != 1 || a.update.state != updateAvailable || a.update.release == nil || a.update.release.Version != "9.9.9" || !a.update.sheetOpen {
+		t.Fatalf("manual check = %d, state = %v, sheetOpen = %v, release = %+v", checks, a.update.state, a.update.sheetOpen, a.update.release)
+	}
+	if err := tt.Click("立即下载 · 18.0 MB"); err != nil {
+		t.Fatal(err)
+	}
+	runUpdatePost(t, posted)
+	runUpdatePost(t, posted)
+	tt.Advance(time.Second)
+	tt.Frame()
+	if a.update.state != updateReady || installed != 1 {
+		t.Fatalf("installed update state = %v, installed = %d", a.update.state, installed)
+	}
+	if err := tt.Click("稍后安装"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(time.Second)
+	tt.Frame()
+	if err := tt.Click("打开问题反馈"); err != nil {
+		t.Fatal(err)
+	}
+	if urls := tt.OpenedURLs(); len(urls) != 1 || urls[0] != "https://github.com/Amamiya23/Lilt/issues" {
+		t.Fatalf("opened URLs = %v", urls)
+	}
+}
+
+// Mobile toasts auto-dismiss after the shorter mobile timeout and can be swiped left to dismiss.
+func TestMobileToastDismissAndDuration(t *testing.T) {
+	a := mobileBrowseFixture(pageHome)
+	tt := ui.NewTester(a.view, 390, 844)
+	defer tt.Close()
+	tt.Advance(time.Second)
+
+	// Auto-dismiss after mobileToastTimeout (~2s) instead of the 4s default.
+	a.toast = "已添加到播放列表"
+	a.refreshView()
+	tt.Advance(250 * time.Millisecond)
+	if _, ok := tt.Find("已添加到播放列表"); !ok {
+		t.Fatal("toast did not appear")
+	}
+	tt.Advance(mobileToastTimeout + 300*time.Millisecond)
+	if _, ok := tt.Find("已添加到播放列表"); ok {
+		t.Fatal("mobile toast lingered past mobileToastTimeout")
+	}
+
+	// Left-swipe dismisses immediately; a tiny drag snaps back without dismissing.
+	a.toast = "已设为下一首播放"
+	a.refreshView()
+	tt.Advance(250 * time.Millisecond)
+	r, ok := tt.Find("已设为下一首播放")
+	if !ok {
+		t.Fatal("second toast did not appear")
+	}
+	pt := r.Center()
+	tt.FingerDown(pt)
+	tt.FingerMove(ui.Point{X: pt.X - 15, Y: pt.Y})
+	tt.FingerUp(ui.Point{X: pt.X - 15, Y: pt.Y})
+	tt.Advance(300 * time.Millisecond)
+	if _, ok := tt.Find("已设为下一首播放"); !ok {
+		t.Fatal("tiny drag dismissed toast")
+	}
+	r, _ = tt.Find("已设为下一首播放")
+	pt = r.Center()
+	tt.FingerDown(pt)
+	tt.FingerMove(ui.Point{X: pt.X - 80, Y: pt.Y})
+	tt.FingerUp(ui.Point{X: pt.X - 80, Y: pt.Y})
+	tt.Advance(300 * time.Millisecond)
+	if _, ok := tt.Find("已设为下一首播放"); ok {
+		t.Fatal("left swipe did not dismiss mobile toast")
+	}
+}
+
+// Render compact pages using the catalog fixtures for visual review.
+func TestMobileDetailFrames(t *testing.T) {
+	if os.Getenv("NM_FRAMES") == "" {
+		t.Skip()
+	}
+	for name, r := range map[string]route{"daily": {page: pageDaily}, "sheet": {page: pageDaily}, "search": {page: pageSearch, query: "MyGO"}, "settings": {page: pageSettings}, "user": {page: pageUser, id: 9}, "artist": {page: pageArtist, id: 7}} {
+		a := catalogApp()
+		a.mobile = true
+		a.route = r
+		a.query = r.query
+		a.daily = a.artists[7].profile.Songs
+		a.pl = queuePopupApp(9).pl
+		tt := ui.NewTester(a.view, 390, 800)
+		if name == "sheet" {
+			tt.Click("歌曲操作")
+		}
+		tt.Advance(time.Second)
+		tt.Frame()
+		saveSettingsFrame(t, "mobile-"+name+".png", tt)
+	}
+}

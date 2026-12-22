@@ -32,6 +32,10 @@ func (a *app) view() {
 		a.viewRevision()
 		return a.pal.bg
 	}))
+	if a.mobile {
+		a.mobileView()
+		return
+	}
 	a.mainView()
 }
 
@@ -41,18 +45,6 @@ func (a *app) mainView() {
 		a.viewRevision()
 		return a.pal.dark
 	}
-	tabs := ui.NewAnimated(float32(a.route.tab), segmentMotion)
-	a.collectionTabs = tabs
-	ui.Watch(func() route {
-		a.viewRevision()
-		return a.route
-	}, func(next, prev route) {
-		if next.page == prev.page && next.id == prev.id {
-			tabs.Set(float32(next.tab))
-		} else {
-			tabs.Jump(float32(next.tab))
-		}
-	})
 	a.shortcuts()
 	ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Stretch)).Hidden(func() bool {
@@ -84,11 +76,26 @@ func (a *app) mainView() {
 				a.viewRevision()
 				return a.sidebarColors(c).divider
 			}), s.BorderWidth(0, 0, 0, 1)).Children(func() {
-				ui.DynamicOn(func() route {
+				type pageKey struct {
+					route
+					searchDark bool
+				}
+				ui.DynamicOn(func() pageKey {
 					a.viewRevision()
-					return a.route
-				}, func(r route) {
-					switch r.page {
+					r := a.route
+					searchDark := false
+					if r.page == pageSearch {
+						// Keep the desktop search header and its field mounted while
+						// the query, tabs and results change underneath.
+						r = route{page: pageSearch}
+						searchDark = a.pal.dark
+					}
+					return pageKey{route: r, searchDark: searchDark}
+				}, func(key pageKey) {
+					switch key.page {
+					case pageSearch:
+						a.searchDesktopPage()
+						return
 					case pageSettings:
 						a.settingsPage()
 						return
@@ -108,12 +115,13 @@ func (a *app) mainView() {
 	})
 	ui.DynamicOn(dark, func(bool) {
 		a.loginDialog()
+		a.signOutDialog()
 		a.playlistNameDialog()
 		a.deletePlaylistDialog()
 	})
 	ui.Watch(a.viewRevision, func(_, _ uint64) {
 		if a.toast != "" {
-			c.Toast(a.toast)
+			a.showToast(c, a.toast)
 			a.toast = ""
 		}
 		a.syncWindows()
@@ -144,7 +152,7 @@ func (a *app) shortcuts() {
 		})
 	}))
 	ui.Shortcut(0, ui.KeySpace, func() {
-		if !a.cacheMoving && !a.searchBox.Focused() && !a.settingsPane.FocusWithin() &&
+		if !a.cacheMoving && !a.login.open && !a.searchBox.Focused() && !a.settingsPane.FocusWithin() &&
 			!a.lyricsSizeOpen && !a.lyricsSizeTrigger.Focused() && !a.square.tagsOpen && !a.square.tagsTrigger.Focused() {
 			a.pl.TogglePlay()
 		}
@@ -242,6 +250,12 @@ func (a *app) show(r route) {
 	if a.route.page == pageSquare && r.page != pageSquare {
 		a.square.tagsOpen = false
 	}
+	if a.route.page != r.page || a.route.id != r.id {
+		for _, slide := range a.segmentSlides {
+			slide.pending = false
+		}
+	}
+	enteringHome := a.route.page != pageHome && r.page == pageHome
 	a.route = r
 	if r.page == pageSearch {
 		a.query, a.searched = r.query, r
@@ -250,6 +264,9 @@ func (a *app) show(r route) {
 		}
 	}
 	a.prunePageStates()
+	if enteringHome {
+		a.applyHomePending()
+	}
 	a.load(r)
 	a.refreshView()
 }
@@ -267,6 +284,8 @@ func (a *app) load(r route) {
 		if r.tab == 1 && a.isLikedPlaylist(r.id) {
 			a.loadLikedAlbums(false)
 		}
+	case pageLikedAlbums:
+		a.loadLikedAlbums(false)
 	case pageSearch:
 		a.loadSearch(r, false)
 	case pageArtist:
@@ -279,6 +298,13 @@ func (a *app) load(r route) {
 		a.loadPurchased(r.tab, false)
 	case pageSettings:
 		a.measureCache()
+		if a.mobile {
+			a.mobileEnterSettings()
+		}
+	case pageLibrary:
+		if a.mobile {
+			a.mobileEnterLibrary()
+		}
 	case pageSquare:
 		a.loadSquare()
 	}
@@ -369,11 +395,13 @@ func (a *app) sidebar() {
 		nav.Children(func() {
 			ui.DynamicOn(a.sidebarNavKey, func(sidebarNavKey) {
 				allowHover := true
-				a.navItem(iconHome, "首页", route{page: pageHome}, allowHover, navGlide)
-				a.navItem(iconSearch, "搜索", route{page: pageSearch}, allowHover, navGlide)
-				a.navItem(iconRadio, "电台", route{page: pageFM}, allowHover, navGlide)
-				a.navItem(iconCharts, "排行榜", route{page: pageCharts}, allowHover, navGlide)
-				a.navItem(iconPurchased, "已购音乐", route{page: pagePurchased, tab: purchasedAlbums}, allowHover, navGlide)
+				a.navItem(iconHome, iconHomeActive, "首页", route{page: pageHome}, allowHover, navGlide)
+				a.navItem(iconSearch, iconSearchActive, "搜索", route{page: pageSearch}, allowHover, navGlide)
+				a.navItem(iconRadio, iconRadioActive, "电台", route{page: pageFM}, allowHover, navGlide)
+				a.navItem(iconCharts, iconChartsActive, "排行榜", route{page: pageCharts}, allowHover, navGlide)
+				a.navItem(iconRecent, iconRecentActive, "最近播放", route{page: pageRecent}, allowHover, navGlide)
+				a.navItem(iconDownload, iconDownloadActive, "本地与下载", route{page: pageLocal}, allowHover, navGlide)
+				a.navItem(iconPurchased, iconPurchasedActive, "已购音乐", route{page: pagePurchased, tab: purchasedAlbums}, allowHover, navGlide)
 				a.myPlaylists("我的歌单", a.mine, true, &a.mineCollapsed, allowHover, navGlide)
 				a.myPlaylists("收藏的歌单", a.saved, false, &a.savedCollapsed, allowHover, navGlide)
 			})
@@ -384,7 +412,7 @@ func (a *app) sidebar() {
 				a.viewRevision()
 				return a.root().page == pageSettings
 			}, func(_ bool) {
-				a.navItem(iconSettings, "设置", route{page: pageSettings}, true, glide).Style(s.Width(s.Fill))
+				a.navItem(iconSettings, iconSettingsActive, "设置", route{page: pageSettings}, true, glide).Style(s.Width(s.Fill))
 			})
 			a.sidebarUpdateButton()
 		})
@@ -402,7 +430,7 @@ func (a *app) sidebar() {
 	})
 }
 
-func (a *app) navItem(icon *ui.SVG, label string, r route, allowHover bool, glide *hoverGlideTarget) ui.Element {
+func (a *app) navItem(icon, activeIcon *ui.SVG, label string, r route, allowHover bool, glide *hoverGlideTarget) ui.Element {
 	p := a.pal
 	routeSelected := a.root().page == r.page
 	selected := func() bool { return routeSelected && !a.npOpenFlag() }
@@ -410,7 +438,12 @@ func (a *app) navItem(icon *ui.SVG, label string, r route, allowHover bool, glid
 	glide.bind(b, selected, func() bool { return allowHover })
 	a.styleSidebarItem(b, selected, allowHover)
 	b.Children(func() {
-		ui.Icon(icon).Style(s.Width(17), s.Height(17), s.When(selected, s.TextColor(p.accent)))
+		ui.Icon(func() *ui.SVG {
+			if selected() && activeIcon != nil {
+				return activeIcon
+			}
+			return icon
+		}).Style(s.Width(18), s.Height(18), s.When(selected, s.TextColor(p.accent)))
 		ui.Text(label).Style(s.FontSize(13.5), s.FontWeight(500), s.SingleLine(true))
 	})
 	b.OnClick(a.action(func() {
@@ -539,7 +572,12 @@ const pageGap = 12
 // insets returns the room the bars over a page take at its top and its
 // bottom: pages pad their content by it, and scroll under the bars.
 func (a *app) insets() (top, bottom float32) {
+	if a.mobile {
+		return a.mobileInsets()
+	}
 	if a.route.page == pageSearch {
+		// The desktop Search header owns the space below the window strip; its
+		// scrolling body starts directly beneath that fixed header.
 		return 0, playerBarHeight
 	}
 	return pageInsets(ui.Current())
@@ -629,16 +667,6 @@ func (a *app) pageTop() {
 		return s.Px(top)
 	}), ui.LiveOpacity(shown)).DragWindow().
 		Material(glass.ScrollEdge{Hard: true, Background: a.pal.bg})
-	ui.DynamicOn(func() bool { a.viewRevision(); return a.route.page == pageSearch }, func(active bool) {
-		if !active {
-			return
-		}
-		ui.Row().Style(s.Position(s.Absolute), s.Top(0), s.Left(pagePad), s.Right(140), s.Height(func() s.Length { return s.Px(topBarFor(c)) }), s.Align(s.Center)).PassThrough(true).Children(func() {
-			// Sibling focus target outside search-field so submitting/Escaping clears its FocusWithin ring.
-			ui.Box().Focusable().FocusRing(false).Ref(&a.searchFocus).Style(s.Width(0), s.Height(0))
-			a.searchField()
-		})
-	})
 	ui.Show(func() bool {
 		a.viewRevision()
 		return len(a.history) > 0
@@ -692,6 +720,12 @@ func (a *app) renderContent() {
 		a.chartsPage()
 	case pagePlaylist:
 		a.playlistPage()
+	case pageLikedAlbums:
+		a.likedAlbumsPage()
+	case pageRecent:
+		a.recentPage()
+	case pageLocal:
+		a.localPage()
 	case pageSearch:
 		a.searchPage()
 	case pageFM:
@@ -730,89 +764,9 @@ func (a *app) centered(err string, retry func()) {
 var (
 	homeFeatured    = qqmusic.FeaturedPlaylists
 	homeCharts      = qqmusic.Charts
-	homeDaily       = qqmusic.DailySongs
+	homeDaily       = qqmusic.DailySongsUpdated
 	homeRecommended = qqmusic.RecommendedPlaylists
 )
-
-type homeLoad struct {
-	gen              int
-	at               time.Time
-	pending          int
-	cataloguePending int
-	catalogueOK      bool
-}
-
-func (h *homeLoad) answered(a *app, apply func(), err error, catalogue bool) {
-	if h.gen != a.homeGen {
-		return
-	}
-	if err == nil {
-		apply()
-	}
-	if catalogue {
-		h.cataloguePending--
-		h.catalogueOK = h.catalogueOK || err == nil
-		if h.cataloguePending == 0 {
-			if h.catalogueOK {
-				a.homeAt = h.at
-			} else if len(a.featured) == 0 && len(a.charts) == 0 {
-				a.homeErr = "无法连接 QQ 音乐，请检查网络"
-			}
-		}
-	}
-	h.pending--
-	a.homeSectionAnswered(h.pending, h.at)
-}
-
-// The midnight timer skips an active load. Catch up once when that batch finishes.
-func (a *app) homeSectionAnswered(pending int, started time.Time) {
-	a.homeLoading = pending > 0
-	if pending == 0 && !started.IsZero() && dailyRenewed(started, time.Now()) {
-		a.loadHome()
-	}
-}
-
-func (a *app) loadHome() {
-	a.loadDailyDislikes()
-	if a.pl != nil && a.pl.Cache != nil {
-		a.loadCachedHome()
-		return
-	}
-	a.homeLoading, a.homeErr = true, ""
-	a.homeGen++
-	a.loadSongShelves()
-	signedIn := a.profile != nil
-	h := &homeLoad{gen: a.homeGen, at: time.Now(), pending: 3, cataloguePending: 2}
-	if signedIn {
-		h.pending++
-	}
-	featured, charts, daily, recommended := homeFeatured, homeCharts, homeDaily, homeRecommended
-	go func() {
-		lists, err := featured(30)
-		a.post(func() { h.answered(a, func() { a.featured = lists }, err, true) })
-	}()
-	go func() {
-		lists, err := charts()
-		a.post(func() { h.answered(a, func() { a.charts = lists }, err, true) })
-	}()
-	go func() {
-		songs, err := daily()
-		a.post(func() { h.answered(a, func() { a.daily, a.homeCache.dailyAt = songs, h.at }, err, false) })
-	}()
-	if signedIn {
-		go func() {
-			lists, err := recommended()
-			a.post(func() { h.answered(a, func() { a.recPlaylists = lists }, err, false) })
-		}()
-	}
-}
-
-// freshenHome also catches up after the window has been asleep overnight.
-func (a *app) freshenHome() {
-	if !a.homeLoading && !a.homeAt.IsZero() && dailyRenewed(a.homeAt, time.Now()) {
-		a.loadHome()
-	}
-}
 
 var beijing = time.FixedZone("CST", 8*60*60)
 

@@ -18,13 +18,24 @@ import (
 
 // These edit playlists with QQ Music; tests replace them.
 var (
-	createPlaylist     = qqmusic.CreatePlaylist
-	renamePlaylist     = qqmusic.RenamePlaylist
-	addToPlaylist      = qqmusic.AddToPlaylist
-	removeFromPlaylist = qqmusic.RemoveFromPlaylist
-	deletePlaylist     = qqmusic.DeletePlaylist
-	unfavoritePlaylist = qqmusic.UnfavoritePlaylist
+	createPlaylist        = qqmusic.CreatePlaylist
+	renamePlaylist        = qqmusic.RenamePlaylist
+	addToPlaylist         = qqmusic.AddToPlaylist
+	removeFromPlaylist    = qqmusic.RemoveFromPlaylist
+	deletePlaylist        = qqmusic.DeletePlaylist
+	favoritePlaylist      = qqmusic.FavoritePlaylist
+	unfavoritePlaylist    = qqmusic.UnfavoritePlaylist
+	readPlaylistFavorited = qqmusic.PlaylistFavorited
 )
+
+// playlistFavorite tracks a non-owned playlist's collection status for one
+// account, and any in-flight status read or write.
+type playlistFavorite struct {
+	uid      int64
+	favorite bool
+	known    bool
+	pending  bool
+}
 
 // nameDialog asks for a playlist's name: a new one's, or one's new name.
 type nameDialog struct {
@@ -63,6 +74,162 @@ func (a *app) savedPlaylist(id int64) *qqmusic.Playlist {
 	return nil
 }
 
+func (a *app) playlistFavoriteFor(id, uid int64) *playlistFavorite {
+	if a.playlistFavs == nil {
+		a.playlistFavs = map[int64]*playlistFavorite{}
+	}
+	state := a.playlistFavs[id]
+	if state == nil || state.uid != uid {
+		state = &playlistFavorite{uid: uid}
+		a.playlistFavs[id] = state
+	}
+	return state
+}
+
+// playlistFavorited reports whether the listener has saved the playlist.
+func (a *app) playlistFavorited(id int64) bool {
+	if a.savedPlaylist(id) != nil {
+		return true
+	}
+	if a.profile == nil {
+		return false
+	}
+	state := a.playlistFavs[id]
+	return state != nil && state.uid == a.profile.UserID && state.known && state.favorite
+}
+
+// playlistFavoritePending reports whether a favorite request for the playlist is in flight.
+func (a *app) playlistFavoritePending(id int64) bool {
+	if a.profile == nil {
+		return false
+	}
+	state := a.playlistFavs[id]
+	return state != nil && state.uid == a.profile.UserID && state.pending
+}
+
+// checkPlaylistFavorite reads a non-owned playlist's collection status when
+// the listener's saved list does not already include it.
+func (a *app) checkPlaylistFavorite(id int64) {
+	if a.profile == nil || id <= 0 || a.editable(id) != nil || a.isLikedPlaylist(id) || a.savedPlaylist(id) != nil {
+		return
+	}
+	uid := a.profile.UserID
+	state := a.playlistFavs[id]
+	if state != nil && state.uid == uid && (state.known || state.pending) {
+		return
+	}
+	state = a.playlistFavoriteFor(id, uid)
+	state.pending = true
+	go func() {
+		favorited, err := readPlaylistFavorited(id)
+		a.post(func() { a.playlistFavoriteStatusAnswered(uid, id, favorited, err) })
+	}()
+}
+
+func (a *app) playlistFavoriteStatusAnswered(uid, id int64, favorited bool, err error) {
+	if a.profile == nil || a.profile.UserID != uid {
+		return
+	}
+	state := a.playlistFavs[id]
+	if state == nil || state.uid != uid || !state.pending {
+		return
+	}
+	state.pending = false
+	if err != nil {
+		return
+	}
+	state.known, state.favorite = true, favorited
+	if favorited && a.savedPlaylist(id) == nil {
+		if pl := a.playlists[id]; pl != nil {
+			a.addSavedPlaylist(pl)
+			a.saveUserPlaylistsCache()
+		}
+	}
+}
+
+func (a *app) addSavedPlaylist(pl *qqmusic.Playlist) {
+	if pl == nil || pl.ID <= 0 || a.savedPlaylist(pl.ID) != nil {
+		return
+	}
+	s := qqmusic.Playlist{
+		ID:         pl.ID,
+		Name:       pl.Name,
+		CoverURL:   pl.Cover(),
+		TrackCount: pl.TrackCount,
+		Creator:    pl.Creator,
+	}
+	if s.TrackCount == 0 {
+		s.TrackCount = len(pl.Tracks)
+	}
+	a.saved = slices.Insert(a.saved, 0, s)
+}
+
+func (a *app) removeSavedPlaylist(id int64) {
+	a.saved = slices.DeleteFunc(a.saved, func(pl qqmusic.Playlist) bool { return pl.ID == id })
+}
+
+// togglePlaylistFavorite saves or unsaves a non-owned playlist.
+func (a *app) togglePlaylistFavorite(pl *qqmusic.Playlist) {
+	if a.profile == nil {
+		a.openLogin()
+		return
+	}
+	if pl == nil || pl.ID <= 0 || a.editable(pl.ID) != nil || a.isLikedPlaylist(pl.ID) {
+		return
+	}
+	uid := a.profile.UserID
+	if state := a.playlistFavs[pl.ID]; state != nil && state.uid == uid && state.pending {
+		return
+	}
+	a.setPlaylistFavorite(pl, !a.playlistFavorited(pl.ID))
+}
+
+func (a *app) setPlaylistFavorite(pl *qqmusic.Playlist, favorite bool) {
+	uid := a.profile.UserID
+	state := a.playlistFavoriteFor(pl.ID, uid)
+	if state.pending {
+		return
+	}
+	state.pending = true
+	go func() {
+		var err error
+		if favorite {
+			err = favoritePlaylist(pl.ID)
+		} else {
+			err = unfavoritePlaylist(pl.ID)
+		}
+		a.post(func() { a.playlistFavoriteWritten(uid, pl, favorite, err) })
+	}()
+}
+
+func (a *app) playlistFavoriteWritten(uid int64, pl *qqmusic.Playlist, favorite bool, err error) {
+	if a.profile == nil || a.profile.UserID != uid {
+		return
+	}
+	state := a.playlistFavs[pl.ID]
+	if state == nil || state.uid != uid || !state.pending {
+		return
+	}
+	state.pending = false
+	if err != nil {
+		if favorite {
+			a.toast = "收藏歌单失败，请稍后再试"
+		} else {
+			a.toast = "取消收藏失败，请稍后再试"
+		}
+		return
+	}
+	state.known, state.favorite = true, favorite
+	if favorite {
+		a.addSavedPlaylist(pl)
+		a.toast = "已收藏歌单"
+	} else {
+		a.removeSavedPlaylist(pl.ID)
+		a.toast = "已取消收藏"
+	}
+	a.saveUserPlaylistsCache()
+}
+
 // loadMine loads the playlists the listener uid made and saved.
 func (a *app) loadMine(uid int64) {
 	a.loadMineWithRefresh(uid, false)
@@ -82,6 +249,7 @@ func (a *app) loadMineWithRefresh(uid int64, force bool) {
 				a.post(func() {
 					if a.profile != nil && a.profile.UserID == uid && a.mine == nil && a.saved == nil {
 						a.mine, a.saved = made, saved
+						a.clearAnsweredPlaylistFavorites(uid)
 						a.refreshMineSearch()
 					}
 				})
@@ -97,10 +265,21 @@ func (a *app) loadMineWithRefresh(uid int64, force bool) {
 		a.post(func() {
 			if err == nil && a.profile != nil && a.profile.UserID == uid {
 				a.mine, a.saved = made, saved
+				a.clearAnsweredPlaylistFavorites(uid)
 				a.refreshMineSearch()
 			}
 		})
 	}()
+}
+
+// clearAnsweredPlaylistFavorites drops cached statuses after a full saved list
+// arrives; the list and any pending writes are authoritative.
+func (a *app) clearAnsweredPlaylistFavorites(uid int64) {
+	for id, state := range a.playlistFavs {
+		if state.uid == uid && !state.pending {
+			delete(a.playlistFavs, id)
+		}
+	}
 }
 
 // playlistChanged forgets what was loaded of playlist id, which NetEase
@@ -247,6 +426,9 @@ func (a *app) finishPlaylistRemoval(pl qqmusic.Playlist, saved bool, index int, 
 		return
 	}
 	a.invalidatePlaylist(pl.ID)
+	if saved {
+		delete(a.playlistFavs, pl.ID)
+	}
 	a.saveUserPlaylistsCache()
 	a.toast = "已删除歌单"
 	if saved {
@@ -358,7 +540,7 @@ func (a *app) playlistNameDialog() {
 	ui.DialogBase(open, func(backdrop, panel ui.Element) {
 		p := a.pal
 		backdrop.Style(s.Background(radixInk.Alpha(0.35)))
-		stylePlaylistDialog(panel.Key("playlist-name"), p, 16)
+		styleDialogPanel(panel.Key("playlist-name"), p, 16)
 		title, action := "新建歌单", "创建"
 		if d.rename != 0 {
 			title, action = "重命名歌单", "保存"
@@ -388,7 +570,7 @@ func (a *app) deletePlaylistDialog() {
 	ui.DialogBase(open, func(backdrop, panel ui.Element) {
 		p := a.pal
 		backdrop.Style(s.Background(radixInk.Alpha(0.35)))
-		stylePlaylistDialog(panel.Key("playlist-delete"), p, 8)
+		styleDialogPanel(panel.Key("playlist-delete"), p, 8)
 		title, action := "删除歌单", "删除"
 		message := "确定删除歌单“" + d.name + "”吗？删除后无法恢复。"
 		if d.saved {
@@ -404,7 +586,7 @@ func (a *app) deletePlaylistDialog() {
 	})
 }
 
-func stylePlaylistDialog(panel ui.Element, p palette, gap float32) {
+func styleDialogPanel(panel ui.Element, p palette, gap float32) {
 	panel.Style(s.Width(360), s.Padding(24), s.Radius(18), s.Gap(gap), s.Background(p.bg),
 		s.BorderWidth(1), s.BorderColor(p.hairline), s.Shadow(s.BoxShadow{Y: 24, Blur: 60, Spread: -12, Color: radixInk.Alpha(0.4)}),
 		s.Enter(s.Scale(0.94)), s.Exit(s.Scale(0.96)),

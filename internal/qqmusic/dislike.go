@@ -49,7 +49,7 @@ func DislikeSong(uid, id int64) error {
 		return ErrDislikeUnconfirmed
 	}
 	if *write.Retcode != 0 {
-		return &ProtocolError{0, *write.Retcode, dislikeModule, "AddDislike"}
+		return &ProtocolError{Code: *write.Retcode, Module: dislikeModule, Method: "AddDislike"}
 	}
 
 	list, err := readDislikePage(ctx, s, 1, 0)
@@ -139,7 +139,7 @@ func readDislikePage(ctx context.Context, s Session, page int, lastID int64) (di
 		return dislikePage{}, errors.New("qqmusic: missing blacklist status")
 	}
 	if *list.Retcode != 0 {
-		return dislikePage{}, &ProtocolError{0, *list.Retcode, dislikeModule, method}
+		return dislikePage{}, &ProtocolError{Code: *list.Retcode, Module: dislikeModule, Method: method}
 	}
 	return list, nil
 }
