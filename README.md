@@ -50,6 +50,29 @@
 > [!TIP]
 > **macOS 用户提示**：Lilt 恢复登录时，系统可能会请求访问钥匙串。确认应用来源可信后，输入 Mac 登录密码并点击「始终允许」。由于使用临时签名，更新版本后可能需要重新授权。
 
+### KDE Wayland 光标大小（可选）
+
+如果指针进入 Lilt 窗口后大小明显变化，可在 `$XDG_CONFIG_HOME/dconf/`（默认 `~/.config/dconf/`）创建以下两个文件。已配置过这两个文件的用户可直接使用安装器生成的菜单项。
+
+`lilt-cursor.profile`：
+
+```text
+service-db:keyfile/lilt_cursor
+user-db:user
+system-db:local
+system-db:site
+system-db:distro
+```
+
+`lilt_cursor.txt`：
+
+```ini
+[org/gnome/desktop/interface]
+cursor-size=40
+```
+
+`40` 是 Breeze 光标、系统大小 30、缩放 150% 下的实测示例，请按主题和缩放调整。完全退出 Lilt（包括托盘）再启动即可生效。Lilt 仅在 KDE Wayland 下为自身设置 `USE_POINTER_VIEWPORT=1` 和 `DCONF_PROFILE`，保留显式环境设置，不改系统光标。配置位于安装目录之外，重装和更新会保留。要关闭补偿，将 `lilt-cursor.profile` 改名并重启 Lilt；若曾手动修改菜单项，请先用新包重装以恢复标准启动命令。
+
 ## 构建
 
 需要 **Go 1.27.3+**。`vendor/` 已包含固定版本的依赖及本地补丁，桌面端无需 C 工具链。
