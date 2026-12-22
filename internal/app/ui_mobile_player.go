@@ -2,12 +2,11 @@ package app
 
 import (
 	"math"
-	"sync"
 	"time"
 
+	"github.com/egoist/mygo/plugins/glass"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
-	"github.com/egoist/mygo/ui/shader"
 
 	"lilt/internal/qqmusic"
 )
@@ -16,59 +15,70 @@ var playerSpring = ui.Animation{Spring: ui.SpringOptions{Duration: 380 * time.Mi
 
 const mobileBackdropFade = 600 * time.Millisecond
 
-const mobileBackdropSource = `package main
+const (
+	mobileLyricsTopPad = 56
+)
 
-var Top vec4
-var Foot vec4
-var Shade vec4
-var Cover vec4
-var Base vec3
-var Alpha float
-` + backdropDither + backdropGrain + `
-
-func Fragment(dst vec4, pos vec2) vec4 {
-	uv := pos / rectSize()
-	c := mix(Top.rgb, Foot.rgb, uv.y)
-	size := image0Size()
-	if size.x > 0 {
-		at := (pos - Cover.xy) / Cover.zw * size
-		body := image0Sample(at).rgb
-		wide := image0Sample((uv * 0.9 + vec2(0.05)) * size).rgb
-		cover := clamp(mix(body, wide, 0.18), vec3(0), vec3(1))
-		luma := dot(cover, vec3(0.2126, 0.7152, 0.0722))
-		tone := 0.44 * luma * (1.45 - 0.45*luma)
-		c = Base + vec3(tone) + 0.38*(cover - vec3(luma))
-	}
-	c = mix(c, Shade.rgb, Shade.a * smoothstep(0.62, 1.0, uv.y))
-	c = mix(c, Shade.rgb, 0.06 * smoothstep(0.25, 0.75, length(uv - vec2(0.5))))
-	pixel := floor(dst.xy)
-	n := dither(pixel) + 2.0*grain(pixel)
-	color := clamp(c + vec3(n / 255.0), vec3(0), vec3(1))
-	return vec4(color * Alpha, Alpha)
+type lyricRowMetrics struct {
+	padding, gap float32
 }
-`
 
-var mobileBackdropShader = sync.OnceValue(func() *shader.Shader { return shader.MustCompile(mobileBackdropSource) })
+func mobileLyricsStyle(hasTranslation bool) linesStyle {
+	if hasTranslation {
+		return linesStyle{size: 23.5, translationSize: 14, weight: 800, lineHeight: 1.22}
+	}
+	return linesStyle{size: 25, translationSize: 14, weight: 800, lineHeight: 1.24}
+}
 
-func drawMobileBackdropLayer(p *ui.Painter, r ui.Rect, art *artwork, tint s.Color, alpha float32) {
-	if alpha <= 0 {
-		return
+func mobileLyricRowMetrics(hasTranslation bool) lyricRowMetrics {
+	if hasTranslation {
+		return lyricRowMetrics{padding: 5, gap: 2}
 	}
-	top, foot := backdropColors(tint)
-	var blurred *ui.Bitmap
-	var cover ui.Rect
-	if art != nil && art.backdrop != nil {
-		blurred = art.backdrop
-		w, h := blurred.Size()
-		cover = coverRect(r, float32(w), float32(h))
+	return lyricRowMetrics{padding: 6, gap: 2}
+}
+
+// mobileLyricLineOpacity keeps the active lyric bright and lets surrounding
+// lines recede smoothly with distance instead of flattening behind a floor.
+func mobileLyricLineOpacity(i, cur int) float32 {
+	if cur < 0 {
+		return 0.32
 	}
-	mobileBackdropShader().Draw(p, r, shader.Options{
-		Uniforms: map[string]any{
-			"Top": top, "Foot": foot, "Shade": radixInk.Alpha(0.22), "Base": radixGray(true, 2),
-			"Cover": [4]float32{cover.X - r.X, cover.Y - r.Y, cover.W, cover.H}, "Alpha": alpha,
-		},
-		Images: [4]*ui.Bitmap{blurred},
-	})
+	d := i - cur
+	switch {
+	case d == 0:
+		return 1
+	case d == 1:
+		return 0.38
+	case d == 2:
+		return 0.27
+	case d == 3:
+		return 0.19
+	case d > 3:
+		return 0.14
+	case d == -1:
+		return 0.22
+	case d == -2:
+		return 0.15
+	default:
+		return 0.11
+	}
+}
+
+func (a *app) mobileLyricsAppearance(hasTranslation bool, lang, font string) linesStyle {
+	st := mobileLyricsStyle(hasTranslation)
+	st.font = a.originalLyricsFont(lang, font)
+	st.translationFont = font
+	st.lang = lang
+	return st
+}
+
+func (a *app) mobileLyricScrollPadding(topPad, height float32) s.Attr {
+	return s.Padding(topPad, 0, height*(1-lyricsReadingAnchor), 0)
+}
+
+func (a *app) mobileLyricRowStyle(hasTranslation bool) s.Attr {
+	metrics := mobileLyricRowMetrics(hasTranslation)
+	return s.Of(s.Padding(metrics.padding, 0), s.Gap(metrics.gap))
 }
 
 type mobileBackdropLayer struct {
@@ -93,6 +103,8 @@ type mobileBackdropState struct {
 	base   []mobileBackdropLayer
 	target *mobileBackdropLayer
 	shown  bool
+	flowDrift
+	uniforms map[string]any
 }
 
 // mobileBackdrop crossfades the blurred artwork beneath the mobile player while
@@ -109,6 +121,11 @@ func (a *app) mobileBackdrop() {
 	})
 	el.Cache()
 	ui.Effect(func() { state.fade.Get(); state.el.Repaint() })
+	ui.Effect(func() {
+		a.viewRevision()
+		a.settings.backdropStyle()
+		state.el.Repaint()
+	})
 	ui.Watch(func() float32 { return state.fade.Get() }, func(v, _ float32) {
 		if v >= 1 && state.target != nil {
 			state.base = []mobileBackdropLayer{{art: state.target.art, tint: state.target.tint, w: 1}}
@@ -227,7 +244,34 @@ func (s *mobileBackdropState) update(cue mobileBackdropCue) {
 	s.fade.Set(1)
 }
 
+// step advances the flow clock only while the flow style is selected, the
+// music plays, and motion is allowed.
+func (s *mobileBackdropState) step(now time.Time, flow, playing, animate bool) bool {
+	if !flow {
+		s.speed, s.last, s.drift = 0, time.Time{}, 0
+		return false
+	}
+	return s.stepFlow(now, playing, animate)
+}
+
+func (s *mobileBackdropState) hasFlowArt() bool {
+	if s.target != nil && s.target.art != nil && s.target.art.backdrop != nil {
+		return true
+	}
+	for _, l := range s.base {
+		if l.art != nil && l.art.backdrop != nil {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *mobileBackdropState) draw(p *ui.Painter, r ui.Rect) {
+	flow := s.a.settings.backdropStyle() == backdropFlow
+	moving := s.step(p.Now(), flow, s.a.pl.Playing(), p.Accelerated() && !p.ReduceMotion() && s.hasFlowArt())
+	if s.uniforms == nil {
+		s.uniforms = make(map[string]any, 6)
+	}
 	k := float32(0)
 	if s.target != nil {
 		k = clamp01(s.fade.Peek())
@@ -238,7 +282,7 @@ func (s *mobileBackdropState) draw(p *ui.Painter, r ui.Rect) {
 			return
 		}
 		total += weight
-		drawMobileBackdropLayer(p, r, l.art, l.tint, weight/total)
+		drawFlowWithAlpha(p, r, l.art, l.tint, float32(s.drift), weight/total, s.uniforms)
 	}
 	for _, l := range s.base {
 		w := l.w
@@ -251,7 +295,10 @@ func (s *mobileBackdropState) draw(p *ui.Painter, r ui.Rect) {
 		paint(*s.target, k)
 	}
 	if total <= 0 {
-		drawMobileBackdropLayer(p, r, nil, radixSage(true, 9), 1)
+		drawFlowWithAlpha(p, r, nil, radixSage(true, 9), float32(s.drift), 1, s.uniforms)
+	}
+	if moving {
+		p.RepaintAfter(backdropFrame)
 	}
 }
 
@@ -375,10 +422,54 @@ func (a *app) mobilePlayer(mode *ui.Signal[int], reveal *ui.Animated) {
 				}
 			})
 			grip.Children(func() { ui.Box().Style(s.Width(46), s.Height(5), s.Radius(3), s.Background(white.Alpha(.5))) })
+			ui.DynamicOn(func() string { a.viewRevision(); return a.pl.Radio() }, func(radio string) {
+				if radio != "" {
+					a.mobileRadioChip(radio)
+				}
+			})
 			a.mobileStage(motion, mode)
 			a.mobileTransport(motion, mode, spacing)
 		})
 	})
+}
+
+// mobileRadioChip names the radio playing above the track, and leaves it on tap.
+func (a *app) mobileRadioChip(name string) {
+	icon, label, exit := iconRadio, "电台", "退出电台"
+	if name == heartRadio {
+		icon, label, exit = iconHeartFill, "心动模式", "退出心动模式"
+	}
+	pressed := ui.NewSignal(false)
+	chip := ui.ButtonBase().Key("radio-chip").Label(exit).Tooltip(exit).Style(
+		s.Height(26), s.Padding(0, 9, 0, 10), s.Gap(6), s.Radius(999),
+		s.Align(s.Center), s.Justify(s.Center), s.AlignSelf(s.Center), s.Margin(0, 0, 6, 0),
+		s.TextColor(white), s.Pressed(s.Scale(0.95)),
+		s.Shadow(s.BoxShadow{Y: 2, Blur: 10, Spread: -3, Color: radixInk.Alpha(0.12)}),
+		ui.Animate(&ui.Transition{Animation: ui.Snappy, Colors: true, Pose: true}),
+	).Material(glass.Blur{Radius: 22})
+	chip.OnPress(pressed.Set)
+	chip.Draw(func(p *ui.Painter, r ui.Rect) {
+		radius := r.H / 2
+		top, bot := white.Alpha(0.15), white.Alpha(0.08)
+		rim := white.Alpha(0.14)
+		if pressed.Peek() {
+			top, bot = white.Alpha(0.22), white.Alpha(0.14)
+			rim = white.Alpha(0.22)
+		}
+		p.FillGradient(r, ui.LinearGradient{Angle: 180, Stops: []ui.GradientStop{
+			{Color: top, At: 0},
+			{Color: bot, At: 1},
+		}}, radius)
+		p.Border(r, rim, 0.5, radius)
+	})
+	ui.Effect(func() { pressed.Get(); chip.Repaint() })
+	chip.Children(func() {
+		ui.Icon(icon).Style(s.Width(12), s.Height(12), s.TextColor(white.Alpha(0.84)))
+		ui.Text(label).Style(s.FontSize(11.5), s.FontWeight(550), s.LetterSpacing(0.25), s.SingleLine(true), s.TextColor(white.Alpha(0.92)))
+		ui.Box().Style(s.Width(1), s.Height(10), s.Background(white.Alpha(0.16)))
+		ui.Icon(iconX).Style(s.Width(10), s.Height(10), s.TextColor(white.Alpha(0.60)))
+	})
+	chip.OnClick(a.action(a.exitRadio))
 }
 
 // Track in window coordinates because the pressed element moves with the finger.
@@ -684,25 +775,8 @@ func (a *app) mobileCover(cue mobileTrackCue, side float32, m *mobileTrackMotion
 	})
 }
 
-// Mask the glyphs in viewport coordinates. The real backdrop shows through
-// even during transforms and artwork changes, with no overlay to hit-test.
 func mobileLyricsMask(scroll ui.Element) {
-	ui.Watch(func() float32 { return scroll.Size().Get().Height }, func(h, _ float32) {
-		if h <= 0 {
-			return
-		}
-		top, bottom := min(56/h, .25), min(74/h, .3)
-		stops := make([]ui.GradientStop, 0, 18)
-		for i := range 9 {
-			t := float32(i) / 8
-			stops = append(stops, ui.GradientStop{At: top * t, Color: white.Alpha(smoothstep(0, 1, t))})
-		}
-		for i := range 9 {
-			t := float32(i) / 8
-			stops = append(stops, ui.GradientStop{At: 1 - bottom*(1-t), Color: white.Alpha(1 - smoothstep(0, 1, t))})
-		}
-		scroll.Mask(ui.Mask{Image: ui.LinearGradient{Angle: 180, Stops: stops}})
-	})
+	mobileEdgeFadeMask(scroll, 56, 74)
 }
 
 func mobileTrackText(tr *qqmusic.Track, size float32) ui.Element {
@@ -714,15 +788,12 @@ func mobileTrackText(tr *qqmusic.Track, size float32) ui.Element {
 	return col
 }
 
-var playerLyricsIcon = strokeIcon(`<path d="M7 3.5h10a4.5 4.5 0 0 1 4.5 4.5v6a4.5 4.5 0 0 1-4.5 4.5h-6L6 22v-3.6A4.5 4.5 0 0 1 2.5 14V8A4.5 4.5 0 0 1 7 3.5Z"/><path d="M10 8.5c-1.6.7-2.3 2-2.3 4h2.2v-1.3H8M16 8.5c-1.6.7-2.3 2-2.3 4h2.2v-1.3H14"/>`)
-var playerQueueIcon = strokeIcon(`<path d="M4 5h16M4 12h8M4 19h8"/><path d="m16.5 10.5 5.5 4.9-5.5 4.9Z"/>`)
-
 func (a *app) mobileTransport(m *mobileTrackMotion, mode *ui.Signal[int], spacing func() float32) {
 	pl := a.pl
 	c := ui.Current()
 	ui.Watch(func() string { a.viewRevision(); return pl.Err() }, func(err, _ string) {
 		if err != "" {
-			c.Toast(err)
+			a.showToast(c, err)
 		}
 	})
 	safe := c.SafeArea()
@@ -745,7 +816,7 @@ func (a *app) mobileTransport(m *mobileTrackMotion, mode *ui.Signal[int], spacin
 			iconButton(iconNext, 30, white, "下一首", mediaSurface).Style(s.Width(56), s.Height(56)).OnClick(m.next)
 		})
 		ui.Row().Style(s.Justify(s.Center), s.Gap(56)).Children(func() {
-			tab := func(i int, icon *ui.SVG, label string) {
+			tab := func(i int, icon, activeIcon *ui.SVG, label string) {
 				active := func() bool { return mode.Get() == i }
 				ui.ButtonBase().Label(label).AccessSelected(active).Style(
 					s.Width(52), s.Height(48), s.Align(s.Center), s.Justify(s.Center),
@@ -758,12 +829,17 @@ func (a *app) mobileTransport(m *mobileTrackMotion, mode *ui.Signal[int], spacin
 						mode.Set(i)
 					}
 				}).Children(func() {
-					ui.Icon(icon).Style(s.Width(25), s.Height(25), s.When(active, s.Y(-3), s.Scale(1.08)), ui.Animate(&ui.Transition{Animation: playerSpring, Pose: true}))
+					ui.Icon(func() *ui.SVG {
+						if active() {
+							return activeIcon
+						}
+						return icon
+					}).Style(s.Width(25), s.Height(25), s.When(active, s.Y(-3)), ui.Animate(&ui.Transition{Animation: playerSpring, Pose: true}))
 					ui.Box().Style(s.Position(s.Absolute), s.Left(23.5), s.Bottom(2), s.Width(5), s.Height(5), s.Radius(3), s.Background(white), s.Opacity(0), s.When(active, s.Opacity(1)), ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: 150 * time.Millisecond}, Opacity: true}))
 				})
 			}
-			tab(1, playerLyricsIcon, "歌词")
-			tab(2, playerQueueIcon, "播放列表")
+			tab(1, iconLyrics, iconLyricsActive, "歌词")
+			tab(2, iconQueue, iconQueueActive, "播放列表")
 		})
 	})
 }

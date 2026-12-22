@@ -2,6 +2,7 @@ package app
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"image"
 	"image/color"
@@ -22,6 +23,7 @@ import (
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
+	"lilt/internal/localmusic"
 	"lilt/internal/player"
 	"lilt/internal/qqmusic"
 )
@@ -669,82 +671,31 @@ func BenchmarkArtDecode(b *testing.B) {
 	}
 }
 
-// The drift eases in as the music plays and glides to a stop as it
-// pauses; the bass swells and settles.
+// The drift eases in as the music plays and glides to a stop as it pauses.
 func TestBackdropDrifts(t *testing.T) {
 	var bd backdropCache
 	now := time.Unix(0, 0)
-	var quiet [player.Bands]float32
 	for range 120 {
 		now = now.Add(backdropFrame)
-		bd.step(now, true, quiet, true)
+		bd.stepFlow(now, true, true)
 	}
 	if bd.speed != 1 || bd.drift <= 0 {
 		t.Fatalf("playing: speed %v, drift %v", bd.speed, bd.drift)
 	}
-	var loud [player.Bands]float32
-	for i := range loud {
-		loud[i] = 1
-	}
-	now = now.Add(backdropFrame)
-	bd.step(now, true, loud, true)
-	if bd.level.group(0, 6) <= 0.2 {
-		t.Errorf("bass %v on a beat", bd.level.group(0, 6))
-	}
 	moving := true
 	for range 120 {
 		now = now.Add(backdropFrame)
-		moving = bd.step(now, false, quiet, false)
+		moving = bd.stepFlow(now, false, true)
 	}
 	if moving || bd.speed != 0 {
 		t.Errorf("paused: still moving, speed %v", bd.speed)
 	}
 	at := bd.drift
 	now = now.Add(time.Second)
-	bd.step(now, false, quiet, false)
+	bd.stepFlow(now, false, true)
 	if bd.drift != at {
 		t.Error("drifted while paused")
 	}
-}
-
-// With NM_FRAMES set, saves the fog of a few covers as it drifts,
-// and on a beat, one row a cover.
-func TestBackdropDriftFrames(t *testing.T) {
-	dir := os.Getenv("NM_FRAMES")
-	if dir == "" {
-		t.Skip()
-	}
-	const w, h = 300, 420
-	var rows []*image.RGBA
-	for _, q := range []string{"春日影 MyGO", "晴天 周杰伦", "夜に駆ける"} {
-		hits, err := qqmusic.Search(q, 1)
-		if err != nil || len(hits) == 0 {
-			t.Fatal(q, err)
-		}
-		img, err := fetchImage(qqmusic.Sized(hits[0].Album.PicURL, 600))
-		if err != nil {
-			t.Fatal(err)
-		}
-		art := &artwork{tint: dominantColor(img)}
-		shots := []struct{ drift, bass float32 }{{0, 0}, {2, 0}, {4, 0}, {4, 0.9}}
-		row := image.NewRGBA(image.Rect(0, 0, w*len(shots), h))
-		for i, s := range shots {
-			tt := ui.NewTester(func() {
-				ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill)).Draw(func(p *ui.Painter, r ui.Rect) { drawFog(p, r, art.tint, s.drift, s.bass) })
-			}, float32(w), float32(h))
-			tt.Frame()
-			shot := tt.Image()
-			draw.Draw(row, image.Rect(i*w, 0, (i+1)*w, h), shot, shot.Bounds().Min, draw.Src)
-		}
-		rows = append(rows, row)
-	}
-	out := image.NewRGBA(image.Rect(0, 0, rows[0].Bounds().Dx(), h*len(rows)))
-	for i, r := range rows {
-		draw.Draw(out, image.Rect(0, i*h, r.Bounds().Dx(), (i+1)*h), r, image.Point{}, draw.Src)
-	}
-	f, _ := os.Create(filepath.Join(dir, "drift.png"))
-	defer f.Close()
-	png.Encode(f, out)
 }
 
 // A cover that loads while its place shows fades in; one ready as its
@@ -814,6 +765,89 @@ func TestDecodeArtCapsOversizedAndRestores(t *testing.T) {
 			px := tt.Image().RGBAAt(32, 32)
 			if px.B < 180 || px.A != 255 {
 				t.Fatalf("released oversized cover failed to restore pixels: %v", px)
+			}
+		})
+	}
+}
+
+type localCoverDiskProbe struct {
+	lookups int
+	keeps   int
+}
+
+func (d *localCoverDiskProbe) LookupCover(string) ([]byte, bool) {
+	d.lookups++
+	return nil, false
+}
+
+func (d *localCoverDiskProbe) KeepCover(string, []byte) bool {
+	d.keeps++
+	return false
+}
+
+func (d *localCoverDiskProbe) DropCover(string) {}
+
+func embeddedLocalCoverMP3(data []byte) []byte {
+	payload := append([]byte{0}, []byte("image/png")...)
+	payload = append(payload, 0, 3, 0)
+	payload = append(payload, data...)
+	frame := make([]byte, 10)
+	copy(frame, "APIC")
+	binary.BigEndian.PutUint32(frame[4:8], uint32(len(payload)))
+	body := append(frame, payload...)
+	header := []byte{'I', 'D', '3', 3, 0, 0, 0, 0, 0, 0}
+	size := len(body)
+	header[6] = byte(size>>21) & 0x7f
+	header[7] = byte(size>>14) & 0x7f
+	header[8] = byte(size>>7) & 0x7f
+	header[9] = byte(size) & 0x7f
+	audio := make([]byte, 417)
+	copy(audio, []byte{0xFF, 0xFB, 0x90, 0x00})
+	return append(append(header, body...), audio...)
+}
+
+// Local embedded and sidecar covers load directly and never touch HTTP or the cover disk cache.
+func TestArtCacheLocalCoversSkipNetworkAndDisk(t *testing.T) {
+	dir := t.TempDir()
+	embeddedPath := filepath.Join(dir, "embedded.mp3")
+	if err := os.WriteFile(embeddedPath, embeddedLocalCoverMP3(coverData(t)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	filePath := filepath.Join(dir, "sidecar.png")
+	if err := os.WriteFile(filePath, coverData(t), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		url  string
+	}{
+		{"embedded", localmusic.EmbeddedCoverURL(embeddedPath)},
+		{"file", localmusic.FileCoverURL(filePath)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			posted := make(chan func(), 1)
+			c := newArtCache(func(fn func()) { posted <- fn })
+			c.release = func(*ui.Bitmap) {}
+			fetches := 0
+			c.fetch = func(string) ([]byte, error) {
+				fetches++
+				return nil, errors.New("local cover should not fetch")
+			}
+			disk := &localCoverDiskProbe{}
+			c.disk = disk
+			c.get(tc.url, artCover)
+			select {
+			case fn := <-posted:
+				fn()
+			case <-time.After(2 * time.Second):
+				t.Fatal("local cover did not load")
+			}
+			art := c.get(tc.url, artCover)
+			if art == nil || art.failed || art.bmp == nil {
+				t.Fatalf("local cover = %+v", art)
+			}
+			if fetches != 0 || disk.lookups != 0 || disk.keeps != 0 {
+				t.Fatalf("local cover touched HTTP or disk cache: fetches=%d lookups=%d keeps=%d", fetches, disk.lookups, disk.keeps)
 			}
 		})
 	}

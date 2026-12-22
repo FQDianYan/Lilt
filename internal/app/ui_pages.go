@@ -35,12 +35,20 @@ func (a *app) section(title string) ui.Element {
 	return ui.Text(title).Style(style.FontSize(19), style.FontWeight(700), style.LetterSpacing(-0.3), style.Margin(34, 0, 14, 0))
 }
 
+func (a *app) homeDailyPending() bool {
+	if a.homeProfile() == nil {
+		return a.accountRestore.boot
+	}
+	return len(a.daily) == 0 && (a.homeCache.fetchingDaily || !a.homeCache.hydrated && a.homeLoading ||
+		a.profile == nil && a.accountRestore.loading)
+}
+
 func (a *app) homePage() {
 	a.watchDailyRollover()
 	c := ui.Current()
 	hasShelves := a.songShelves != nil && len(a.songShelves.shelves) > 0
-	// Keep the daily card's first-load space until the rest of Home answers.
-	loading := len(a.featured) == 0 && len(a.charts) == 0 && (a.homeLoading || !hasShelves)
+	// Public sections can be ready while the daily card is still loading.
+	loading := len(a.featured) == 0 && len(a.charts) == 0 && !hasShelves && len(a.daily) == 0 && len(a.recPlaylists) == 0
 	if loading && !a.homeLoading {
 		a.centered(a.homeErr, a.loadHome)
 		return
@@ -53,28 +61,30 @@ func (a *app) homePage() {
 	allowHover := scrollHoverAllowed(scroll, state.Y)
 	scroll.Children(func() {
 		hello := greeting(now)
-		if a.profile != nil {
-			hello += "，" + a.profile.Nickname
+		if profile := a.homeProfile(); profile != nil {
+			hello += "，" + profile.Nickname
 		}
-		ui.Row().Style(style.Gap(16), style.Align(style.Center)).Children(func() {
-			ui.Box().Style(style.Grow(1), style.MinWidth(0)).Children(func() {
-				a.heading(hello, fmt.Sprintf("%d月%d日 %s", now.Month(), now.Day(), weekday(now)))
-			})
-			if a.profile != nil {
+		ui.Row().Style(style.Gap(16), style.Align(style.Center), style.Margin(0, 0, 20, 0)).Children(func() {
+			ui.Text(hello).Style(style.FontSize(30), style.FontWeight(700), style.LetterSpacing(-0.6),
+				style.Grow(1), style.Shrink(1), style.MinWidth(0), style.SingleLine(true), style.Ellipsis("…"))
+			if a.homeProfile() != nil {
 				busy := a.songShelves != nil && a.songShelves.loading
 				label := "换一批"
 				if busy {
 					label = "更新中…"
 				}
-				a.shelfAction(iconReload, label).Label("更换歌曲推荐").Disabled(busy).
-					Style(style.Margin(0, 0, 18, 0)).OnClick(a.action(a.loadSongShelves))
+				a.shelfAction(iconReload, label).Label("更换歌曲推荐").Disabled(busy || !a.canRefreshSongShelves()).OnClick(a.action(a.loadSongShelves))
 			}
 		})
+		if a.homeDailyPending() {
+			a.pageShimmer().bone(dailyRadius).Style(style.Height(dailyHeight))
+		} else {
+			a.dailyCard(a.dailyCardDate(now), allowHover)
+		}
 		if loading {
 			a.homeSkeleton(a.pageShimmer())
 			return
 		}
-		a.dailyCard(a.dailyCardDate(now), allowHover)
 		a.songShelfSection(0, 1, allowHover)
 
 		if len(a.recPlaylists) > 0 {
@@ -164,13 +174,7 @@ func (a *app) playlistCard(pl *qqmusic.Playlist, allowHover ...func() bool) {
 		art := a.liftingCover(hovered)
 		art.Children(func() {
 			a.coverFill(pl.Cover(), 400, 10)
-			if pl.PlayCount > 0 {
-				ui.Row().Style(style.Position(style.Absolute), style.Top(8), style.Right(8), style.Padding(2, 7), style.Radius(999),
-					style.Gap(3), style.Align(style.Center), style.Background(radixInk.Alpha(0.35)), style.TextColor(radixPaper)).Children(func() {
-					ui.Icon(iconHeadset).Style(style.Width(10), style.Height(10))
-					ui.Text(plays(pl.PlayCount)).Style(style.FontSize(10.5), style.FontWeight(600))
-				})
-			}
+			coverPlayCount(pl.PlayCount, 10)
 			a.coverPlayButton(hovered, func() { a.loadPlaylist(pl.ID, true) })
 		})
 		ui.Text(pl.Name).Style(style.FontSize(13), style.FontWeight(500), style.MaxLines(2), style.LineHeight(1.35))
@@ -179,6 +183,35 @@ func (a *app) playlistCard(pl *qqmusic.Playlist, allowHover ...func() bool) {
 		}
 	})
 	card.OnClick(func() { a.open(route{page: pagePlaylist, id: pl.ID}) })
+}
+
+// coverPlayCount overlays a playlist's play count in the top-right corner of
+// its cover over a feathered corner vignette, avoiding a boxy pill sticker.
+func coverPlayCount(count float64, radius float32) {
+	if count <= 0 {
+		return
+	}
+	ui.Box().Style(
+		style.Position(style.Absolute), style.Top(0), style.Left(0), style.Right(0), style.Bottom(0),
+		style.Radius(radius),
+		ui.GradientFill(ui.LinearGradient{
+			Angle: 180,
+			Stops: []ui.GradientStop{
+				{Color: radixInk.Alpha(0.36), At: 0},
+				{Color: radixInk.Alpha(0.18), At: 0.12},
+				{Color: radixInk.Alpha(0.04), At: 0.24},
+				{Color: radixInk.Alpha(0), At: 0.34},
+			},
+		}),
+	)
+	ui.Row().Style(
+		style.Position(style.Absolute), style.Top(7), style.Right(9),
+		style.Gap(3), style.Align(style.Center),
+		style.TextColor(radixPaper.Alpha(0.95)),
+	).Children(func() {
+		ui.Icon(iconPlay).Style(style.Width(8.5), style.Height(8.5), style.TextColor(radixPaper.Alpha(0.88)))
+		ui.Text(plays(count)).Style(style.FontSize(10.5), style.FontWeight(600), style.FontFeatures("tnum"), style.LetterSpacing(0.1), style.LineHeight(1))
+	})
 }
 
 // coverFill fills its parent with a cover, its corners rounded by radius.
@@ -259,7 +292,7 @@ func (a *app) playlistPage() {
 
 func (a *app) playlistHeader(pl *qqmusic.Playlist) {
 	if a.mobile {
-		a.phoneCollection("歌单", pl.Name, pl.Cover(), pl.Tracks)
+		a.mobilePlaylistHeader(pl)
 		return
 	}
 	p := a.pal
@@ -299,15 +332,20 @@ func (a *app) playlistHeader(pl *qqmusic.Playlist) {
 					a.confirmDelete(mine)
 				}))
 			})
-		} else if saved := a.savedPlaylist(pl.ID); saved != nil {
-			more := iconButton(iconMore, 18, p.muted, "更多")
-			more.Menu(func(m *ui.Menu) {
-				m.Item("取消收藏…").OnClick(a.action(func() {
-					a.confirmUnfavorite(saved)
-				}))
-			})
+		} else if !a.isLikedPlaylist(pl.ID) {
+			a.playlistFavoriteButton(pl)
 		}
 	})
+}
+
+func (a *app) playlistFavoriteButton(pl *qqmusic.Playlist) {
+	p := a.pal
+	icon, label, color := iconHeart, "收藏歌单", p.muted
+	if a.playlistFavorited(pl.ID) {
+		icon, label, color = iconHeartFill, "取消收藏歌单", radixRed(p.dark, 9)
+	}
+	iconButton(icon, 20, color, label).Disabled(a.playlistFavoritePending(pl.ID)).
+		OnClick(a.action(func() { a.togglePlaylistFavorite(pl) }))
 }
 
 // collectionHeader keeps collection artwork, metadata and actions aligned across content types.
@@ -358,6 +396,10 @@ func (a *app) trackRowsWithKey(key any, state *listScrollState, tracks []qqmusic
 	top, bottom := a.insets()
 	scroll := state.scrollState()
 	a.setPageScroll(scroll)
+	rowHeight := float32(trackRowHeight)
+	if a.mobile {
+		rowHeight = mobileTrackRowHeight
+	}
 	items := make([]int, 2+len(tracks)+len(footer))
 	for i := range items {
 		items[i] = i
@@ -391,18 +433,26 @@ func (a *app) trackRowsWithKey(key any, state *listScrollState, tracks []qqmusic
 				ui.OnCleanup(func() { currentRow.Set(ui.Element{}) })
 			}
 		}
-	}).EstimatedRowHeight(trackRowHeight).Style(style.Grow(1), style.Padding(top, a.listInset(), bottom, a.listInset()))
+	}).EstimatedRowHeight(rowHeight).Style(style.Grow(1), style.Padding(top, a.listInset(), bottom, a.listInset()))
 	view := list.Element.Key(key).TrackScroll(scroll).ScrollbarInsets(style.Pad(top, 0, bottom, 0))
+	state.mount++
+	mount := state.mount
 	state.visible = list.Visible
 	state.bounds = view.Bounds
 	state.scrollTo = list.ScrollTo
 	ui.OnCleanup(func() {
-		state.visible, state.bounds, state.scrollTo = nil, nil, nil
+		if state.mount == mount {
+			state.visible, state.bounds, state.scrollTo = nil, nil, nil
+		}
 	})
 	allowHover = scrollHoverAllowed(view, scroll.Y)
 	glide = hoverGlide(view, quietHoverTint(p), 10, listHoverGlideDuration, top, bottom)
-	if current >= 0 && !a.mobile {
-		a.locateTrackButton(state, current, headerHeight, currentRow, list.ScrollTo)
+	if current >= 0 {
+		if a.mobile {
+			a.mobileLocateTrackButton(state, current, headerHeight, currentRow, list.ScrollTo)
+		} else {
+			a.locateTrackButton(state, current, headerHeight, currentRow, list.ScrollTo)
+		}
 	}
 }
 
@@ -429,7 +479,7 @@ func (a *app) trackRow(tracks []qqmusic.Track, i int, pid int64, playing, covers
 
 func (a *app) trackRowWithSource(tracks []qqmusic.Track, i int, pid int64, playing, covers, wide bool, glide *hoverGlideTarget, allowHover func() bool, local bool) ui.Element {
 	if a.mobile {
-		return a.phoneTrack(tracks, i, playing)
+		return a.mobileTrack(tracks, i, playing)
 	}
 	search := a.route.page == pageSearch
 	tr := &tracks[i]

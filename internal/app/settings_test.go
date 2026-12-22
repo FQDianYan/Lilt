@@ -304,32 +304,29 @@ func TestProgressEffectSettings(t *testing.T) {
 	}
 }
 
-// The backdrop menu migrates legacy Fog and saves both fields for every selection.
+// The backdrop switch defaults off, saves the flow choice across launches, and
+// loads the removed fog backdrop and legacy Fog switch as flow.
 func TestSettingsBackdropStyle(t *testing.T) {
 	a := newTestApp()
 	a.settings = defaultSettings()
-	if got := a.settings.backdropStyle(); got != backdropFrosted {
-		t.Fatalf("default backdrop = %q, want %q", got, backdropFrosted)
+	if got := a.settings.backdropStyle(); got != backdropStill {
+		t.Fatalf("default backdrop = %q, want %q", got, backdropStill)
 	}
-	for _, saved := range []string{`{"fog":true}`, `{"fog":true,"backdropStyle":"unknown"}`} {
+	for _, saved := range []string{`{"fog":true}`, `{"fog":true,"backdropStyle":"unknown"}`, `{"backdropStyle":"fog"}`} {
 		var legacy settings
 		if err := json.Unmarshal([]byte(saved), &legacy); err != nil {
 			t.Fatal(err)
 		}
-		if got := legacy.backdropStyle(); got != backdropFog {
-			t.Fatalf("%s resolved to %q, want %q", saved, got, backdropFog)
+		if got := legacy.backdropStyle(); got != backdropFlow {
+			t.Fatalf("%s resolved to %q, want %q", saved, got, backdropFlow)
 		}
 	}
 	a.settings.Fog = true
 	a.settings.path = filepath.Join(t.TempDir(), "settings.json")
 	tt := ui.NewTester(a.settingsView, 900, 2000)
-	for _, choice := range []struct{ label, style string }{
-		{"流光", backdropFlow}, {"烟雾", backdropFog}, {"关闭", backdropFrosted},
-	} {
-		if err := tt.Click("选择动态背景"); err != nil {
-			t.Fatal(err)
-		}
-		if err := tt.Click(choice.label); err != nil {
+	tt.Frame()
+	for _, style := range []string{backdropStill, backdropFlow} {
+		if err := tt.Click("切换播放页动态背景"); err != nil {
 			t.Fatal(err)
 		}
 		tt.Frame()
@@ -342,8 +339,8 @@ func TestSettingsBackdropStyle(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, s := range []settings{a.settings, restored} {
-			if s.BackdropStyle != choice.style || s.Fog != (choice.style == backdropFog) {
-				t.Fatalf("after choosing %q, style = %q, fog = %t", choice.label, s.BackdropStyle, s.Fog)
+			if s.BackdropStyle != style || s.Fog {
+				t.Fatalf("after toggling, style = %q, fog = %t, want %q", s.BackdropStyle, s.Fog, style)
 			}
 		}
 	}
@@ -356,7 +353,7 @@ func TestHiResSettingsPersist(t *testing.T) {
 	tt := ui.NewTester(a.settingsView, 900, 2000)
 	tt.Frame()
 	for _, choice := range []struct{ label, level string }{{"Hi-Res（FLAC）", "hires"}, {"无损（FLAC）", "lossless"}, {"Hi-Res（FLAC）", "hires"}} {
-		if err := tt.Click("选择音质"); err != nil {
+		if err := tt.Click("选择播放音质"); err != nil {
 			t.Fatal(err)
 		}
 		if err := tt.Click(choice.label); err != nil {
@@ -376,7 +373,7 @@ func TestHiResSettingsPersist(t *testing.T) {
 		}
 	}
 	if dir := os.Getenv("NM_FRAMES"); dir != "" {
-		if err := tt.Click("选择音质"); err != nil {
+		if err := tt.Click("选择播放音质"); err != nil {
 			t.Fatal(err)
 		}
 		f, err := os.Create(filepath.Join(dir, "hires-settings.png"))
@@ -387,6 +384,92 @@ func TestHiResSettingsPersist(t *testing.T) {
 		if err := png.Encode(f, tt.Image()); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// Download quality follows playback until configured, then persists separately.
+func TestDownloadQualityModel(t *testing.T) {
+	var legacy settings
+	if err := json.Unmarshal([]byte(`{"quality":"lossless"}`), &legacy); err != nil {
+		t.Fatal(err)
+	}
+	if got := legacy.downloadQuality(); got != "lossless" {
+		t.Fatalf("legacy download quality = %q, want lossless", got)
+	}
+	for _, tc := range []struct {
+		name, playback, download, want string
+	}{
+		{"default", "unknown", "", "exhigh"},
+		{"inherits playback", "hires", "", "hires"},
+		{"configured", "standard", "lossless", "lossless"},
+		{"invalid download follows playback", "hires", "unknown", "hires"},
+	} {
+		s := settings{Quality: tc.playback, DownloadQuality: tc.download}
+		if got := s.downloadQuality(); got != tc.want {
+			t.Fatalf("%s: downloadQuality() = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+
+	s := defaultSettings()
+	s.path = filepath.Join(t.TempDir(), "settings.json")
+	s.Quality = "standard"
+	s.DownloadQuality = "lossless"
+	if err := s.save(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(s.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored := defaultSettings()
+	if err := json.Unmarshal(data, &restored); err != nil {
+		t.Fatal(err)
+	}
+	if restored.Quality != "standard" || restored.DownloadQuality != "lossless" || restored.downloadQuality() != "lossless" {
+		t.Fatalf("restored quality=%q download=%q resolved=%q", restored.Quality, restored.DownloadQuality, restored.downloadQuality())
+	}
+}
+
+// Choosing download quality saves it without changing playback quality, and vice versa.
+func TestDownloadQualitySettingsPersist(t *testing.T) {
+	a := newTestApp()
+	a.settings = defaultSettings()
+	a.settings.Quality = "lossless"
+	a.settings.path = filepath.Join(t.TempDir(), "settings.json")
+	tt := ui.NewTester(a.settingsView, 900, 2200)
+	tt.Frame()
+	for _, choice := range []struct{ label, level string }{{"标准（128k）", "standard"}, {"Hi-Res（FLAC）", "hires"}} {
+		if err := tt.Click("选择下载音质"); err != nil {
+			t.Fatal(err)
+		}
+		if err := tt.Click(choice.label); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+		b, err := os.ReadFile(a.settings.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var saved settings
+		if err := json.Unmarshal(b, &saved); err != nil {
+			t.Fatal(err)
+		}
+		if a.settings.DownloadQuality != choice.level || saved.DownloadQuality != choice.level {
+			t.Fatalf("live=%s saved=%s want=%s", a.settings.DownloadQuality, saved.DownloadQuality, choice.level)
+		}
+		if a.settings.Quality != "lossless" || saved.Quality != "lossless" {
+			t.Fatalf("choosing download quality changed playback quality: live=%q saved=%q", a.settings.Quality, saved.Quality)
+		}
+	}
+	if err := tt.Click("选择播放音质"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("标准（128k）"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if a.settings.Quality != "standard" || a.settings.DownloadQuality != "hires" {
+		t.Fatalf("playback=%q download=%q after choosing playback quality", a.settings.Quality, a.settings.DownloadQuality)
 	}
 }
 

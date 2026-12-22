@@ -5,10 +5,13 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/egoist/mygo"
+
+	"lilt/internal/qqmusic"
 )
 
 // settings are the listener's choices, kept in settings.json in the user
@@ -48,8 +51,14 @@ type settings struct {
 	// Quality is the level of the streams: standard, higher, exhigh,
 	// lossless or hires.
 	Quality string `json:"quality"`
+	// DownloadQuality is the level downloads save at; empty follows Quality so
+	// existing installs keep their level.
+	DownloadQuality string `json:"downloadQuality,omitempty"`
 	// Appearance is light, dark, or system to follow the system.
 	Appearance string `json:"appearance"`
+	// MobileGlassStyle selects the mobile bottom dock's liquid or frosted glass.
+	// Empty keeps the current liquid-glass default for older settings files.
+	MobileGlassStyle string `json:"mobileGlassStyle,omitempty"`
 	// SidebarMaterial selects solid or the platform's available translucent materials.
 	SidebarMaterial string `json:"sidebarMaterial,omitempty"`
 	// Smoke makes the progress bars comets trailing smoke as music plays,
@@ -80,9 +89,11 @@ type settings struct {
 	Normalize bool `json:"volumeBalance"`
 	// VolumeBalance selects how far QQ's measured loudness is lifted.
 	VolumeBalance string `json:"volumeBalanceMode,omitempty"`
-	// Fog is the old backdrop switch, kept for settings saved before the selector.
+	// Fog is the old backdrop switch, kept so settings saved before the
+	// selector still load; it now selects the flow.
 	Fog bool `json:"fog"`
-	// BackdropStyle selects how Now Playing paints the cover behind it.
+	// BackdropStyle selects how Now Playing paints the cover behind it:
+	// still, or flow when the backdrop switch is on.
 	BackdropStyle string `json:"backdropStyle,omitempty"`
 	// AppIcon is where the app's icon shows on macOS (appIcons); elsewhere
 	// it is always in the notification area.
@@ -97,9 +108,10 @@ type settings struct {
 	// A pointer to an empty string means restore the platform's default.
 	PendingCacheDir *string `json:"pendingCacheDir,omitempty"`
 	// SearchHistory keeps submitted keywords, most recent first.
-	SearchHistory    []string  `json:"searchHistory,omitempty"`
-	AutoCheckUpdates *bool     `json:"autoCheckUpdates,omitempty"`
-	LastUpdateCheck  time.Time `json:"lastUpdateCheck,omitempty"`
+	SearchHistory          []string  `json:"searchHistory,omitempty"`
+	AutoCheckUpdates       *bool     `json:"autoCheckUpdates,omitempty"`
+	LastUpdateCheck        time.Time `json:"lastUpdateCheck,omitempty"`
+	DismissedUpdateVersion string    `json:"dismissedUpdateVersion,omitempty"`
 
 	path string // where they were loaded from, and are saved to
 }
@@ -171,31 +183,31 @@ func (s *settings) setProgressEffect(effect string) {
 }
 
 const (
-	backdropFrosted = "frosted"
-	backdropFlow    = "flow"
-	backdropFog     = "fog"
+	// backdropStill holds the flow on its first frame. Its saved id stays
+	// "frosted" so settings written before the default matched the flow still load.
+	backdropStill = "frosted"
+	backdropFlow  = "flow"
+	// legacyBackdropFog is the removed fog backdrop; it was animated, so it
+	// loads as the flow.
+	legacyBackdropFog = "fog"
 )
-
-var backdropStyles = []struct{ id, label string }{
-	{backdropFrosted, "关闭"},
-	{backdropFlow, "流光"},
-	{backdropFog, "烟雾"},
-}
 
 func (s settings) backdropStyle() string {
 	switch s.BackdropStyle {
-	case backdropFrosted, backdropFlow, backdropFog:
+	case backdropStill, backdropFlow:
 		return s.BackdropStyle
+	case legacyBackdropFog:
+		return backdropFlow
 	}
 	if s.Fog {
-		return backdropFog
+		return backdropFlow
 	}
-	return backdropFrosted
+	return backdropStill
 }
 
 func (s *settings) setBackdropStyle(style string) {
 	s.BackdropStyle = style
-	s.Fog = style == backdropFog
+	s.Fog = false
 }
 
 func settingsPath() (string, error) {
@@ -353,6 +365,30 @@ func (s settings) appearanceSource() mygo.ThemeSource {
 	}
 }
 
+const (
+	mobileGlassLiquid  = "liquid"
+	mobileGlassFrosted = "frosted"
+)
+
+var mobileGlassStyles = []struct{ id, label string }{
+	{mobileGlassLiquid, "液态玻璃"},
+	{mobileGlassFrosted, "磨砂玻璃"},
+}
+
+func (s settings) mobileGlassStyle() string {
+	if s.MobileGlassStyle == mobileGlassFrosted {
+		return mobileGlassFrosted
+	}
+	return mobileGlassLiquid
+}
+
+func (s *settings) setMobileGlassStyle(style string) {
+	if style != mobileGlassLiquid && style != mobileGlassFrosted {
+		return
+	}
+	s.MobileGlassStyle = style
+}
+
 // Linux can supply a system preference explicitly when GTK and the portal disagree.
 var watchSystemAppearance = func(func(mygo.ThemeSource)) mygo.ThemeSource { return mygo.ThemeSystem }
 
@@ -387,6 +423,32 @@ var qualityLevels = []struct{ level, label string }{
 	{"exhigh", "极高（320k）"},
 	{"lossless", "无损（FLAC）"},
 	{"hires", "Hi-Res（FLAC）"},
+}
+
+// qualityOptions returns the shared level labels and the index matching current,
+// falling back to exhigh when current is not listed.
+func qualityOptions(current string) ([]string, int) {
+	labels := make([]string, len(qualityLevels))
+	selected := 1
+	for i, q := range qualityLevels {
+		labels[i] = q.label
+		if q.level == current {
+			selected = i
+		}
+	}
+	return labels, selected
+}
+
+// downloadQuality returns the configured download level, following playback
+// until a download level is chosen and falling back to exhigh.
+func (s settings) downloadQuality() string {
+	if slices.Contains(qqmusic.Levels, s.DownloadQuality) {
+		return s.DownloadQuality
+	}
+	if slices.Contains(qqmusic.Levels, s.Quality) {
+		return s.Quality
+	}
+	return "exhigh"
 }
 
 // cacheLimits are the sizes the song cache may take, in megabytes.

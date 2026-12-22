@@ -14,8 +14,16 @@ func (a *app) queueButton() {
 	open := ui.NewSignal(a.queueOpen)
 	ui.Watch(func() bool { a.viewRevision(); return a.queueOpen }, func(on, _ bool) { open.Set(on) })
 	ui.Watch(open.Get, func(on, _ bool) { a.queueOpen = on })
-	b := iconButton(iconQueue, 16, p.muted, "播放列表", playerSurface).
+	b := roundButton(16, p.muted, "播放列表", playerSurface).
 		Disabled(func() bool { a.viewRevision(); return a.pl.Current() == nil })
+	b.Children(func() {
+		ui.Icon(func() *ui.SVG {
+			if open.Get() {
+				return iconQueueActive
+			}
+			return iconQueue
+		}).Style(s.Width(18), s.Height(18), s.When(open.Get, s.TextColor(p.accent)))
+	})
 	b.OnClick(func() { open.Set(!open.Peek()) })
 	pop := popoverColors(p.dark)
 	size := c.Size()
@@ -35,6 +43,6 @@ func (a *app) queueButton() {
 			ui.Text(func() string { a.viewRevision(); return strconv.Itoa(len(a.pl.Queue())) }).
 				Style(s.FontSize(12), s.FontFeatures("tnum"), s.TextColor(p.muted))
 		})
-		a.queueTracks(&a.queuePopup, &a.queuePopupAt, p).Style(s.Padding(4, inset, 8, inset)).ScrollbarInsets(s.Pad(4, 0, 8, 0))
+		a.queueTracks(&a.queuePopup, &a.queuePopupAt, p, nil).Style(s.Padding(4, inset, 8, inset)).ScrollbarInsets(s.Pad(4, 0, 8, 0))
 	}, ui.Placement{Side: ui.SideTop, Align: s.End, Offset: (playerBarHeight-32)/2 + 8})
 }

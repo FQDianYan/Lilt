@@ -81,11 +81,11 @@ func (a *app) settingsView() {
 	})
 	ui.Watch(a.viewRevision, func(_, _ uint64) {
 		if a.update.settingsToast != "" {
-			c.Toast(a.update.settingsToast)
+			a.showToast(c, a.update.settingsToast)
 			a.update.settingsToast = ""
 		}
 	})
-	placeToastViewport(func() bool { return false }, func() (float32, float32) { return 0, c.Theme().Space(6) })
+	placeToastViewport(func() bool { return false }, false, func() (float32, float32) { return 0, c.Theme().Space(6) })
 	a.cacheMigrationOverlay(false)
 }
 
@@ -141,7 +141,7 @@ func (a *app) settingsContent(dark bool) {
 					i = k
 				}
 			}
-			settingSegmentsSlide(&i, &a.appearanceSlide, func() {
+			a.segments(segmentAppearance, &i, func() {
 				s.Appearance = modes[i]
 				a.changed()
 			}, "跟随系统", "浅色", "深色")
@@ -160,7 +160,7 @@ func (a *app) settingsContent(dark bool) {
 						i = k
 					}
 				}
-				settingSegments(&i, func() {
+				a.segments(segmentSidebarMaterial, &i, func() {
 					s.SidebarMaterial = modes[i]
 					if a.win != nil {
 						a.win.SetVibrancy(s.sidebarVibrancy())
@@ -239,25 +239,26 @@ func (a *app) settingsContent(dark bool) {
 		})
 	}
 
-	group("播放与音质", func() {
-		row("音质", "下一首生效", func() {
-			labels := make([]string, len(qualityLevels))
-			chosen := qualityLevels[1].label
-			for i, q := range qualityLevels {
-				labels[i] = q.label
-				if q.level == s.Quality {
-					chosen = q.label
+	qualitySelect := func(key, label, current string, target *string) {
+		labels, selected := qualityOptions(current)
+		chosen := labels[selected]
+		settingSelect(&chosen, labels).Key(key).Label(label).OnChange(func() {
+			for _, q := range qualityLevels {
+				if q.label == chosen {
+					*target = q.level
 				}
 			}
-			settingSelect(&chosen, labels).Key("quality").Label("选择音质").OnChange(func() {
-				for _, q := range qualityLevels {
-					if q.label == chosen {
-						s.Quality = q.level
-					}
-				}
-				s.save()
-				a.redraw()
-			})
+			s.save()
+			a.redraw()
+		})
+	}
+
+	group("播放与音质", func() {
+		row("播放音质", "下一首生效", func() {
+			qualitySelect("quality", "选择播放音质", s.Quality, &s.Quality)
+		})
+		row("下载音质", "新下载生效", func() {
+			qualitySelect("download-quality", "选择下载音质", s.downloadQuality(), &s.DownloadQuality)
 		})
 		row("音量平衡", "", func() {
 			labels := make([]string, len(volumeBalances))
@@ -304,6 +305,18 @@ func (a *app) settingsContent(dark bool) {
 				a.redraw()
 			})
 		})
+		row("播放页动态背景", "播放时会增加耗电", func() {
+			flow := s.backdropStyle() == backdropFlow
+			settingSwitch(&flow).Key("backdrop-flow").Label("切换播放页动态背景").OnChange(func() {
+				if flow {
+					s.setBackdropStyle(backdropFlow)
+				} else {
+					s.setBackdropStyle(backdropStill)
+				}
+				s.save()
+				a.redraw()
+			})
+		})
 	})
 
 	group("歌词", func() {
@@ -340,7 +353,7 @@ func (a *app) settingsContent(dark bool) {
 				if s.lyricsMode() == lyricsTaskbar {
 					i = 1
 				}
-				settingSegments(&i, func() {
+				a.segments(segmentLyricsMode, &i, func() {
 					mode := lyricsDesktop
 					if i == 1 {
 						mode = lyricsTaskbar
@@ -358,7 +371,7 @@ func (a *app) settingsContent(dark bool) {
 				if s.DesktopLyricsDoubleLine {
 					i = 1
 				}
-				settingSegments(&i, func() {
+				a.segments(segmentDesktopLyricsLines, &i, func() {
 					s.DesktopLyricsDoubleLine = i == 1
 					s.save()
 					a.redraw()
@@ -377,7 +390,7 @@ func (a *app) settingsContent(dark bool) {
 				if s.TaskbarLyricsMaterial == taskbarMaterialWhite {
 					i = 1
 				}
-				settingSegments(&i, func() {
+				a.segments(segmentTaskbarMaterial, &i, func() {
 					a.setTaskbarLyricsMaterial([]string{taskbarMaterialAcrylic, taskbarMaterialWhite}[i])
 				}, "亚克力", "白色")
 			})
@@ -425,29 +438,6 @@ func (a *app) settingsContent(dark bool) {
 		})
 	})
 
-	group("实验性功能", func() {
-		row("动态背景", "播放时会增加耗电", func() {
-			style := s.backdropStyle()
-			chosen := backdropStyles[0].label
-			labels := make([]string, len(backdropStyles))
-			for i, option := range backdropStyles {
-				labels[i] = option.label
-				if option.id == style {
-					chosen = option.label
-				}
-			}
-			settingSelect(&chosen, labels).Key("backdrop-style").Label("选择动态背景").OnChange(func() {
-				for _, option := range backdropStyles {
-					if option.label == chosen {
-						s.setBackdropStyle(option.id)
-					}
-				}
-				s.save()
-				a.redraw()
-			})
-		})
-	})
-
 	group("关于与更新", func() {
 		ui.DynamicOn(func() string {
 			a.viewRevision()
@@ -477,7 +467,7 @@ func (a *app) settingsContent(dark bool) {
 			})
 		})
 		row("问题反馈", "", func() {
-			settingButton("打开").Key("feedback").Label("打开问题反馈").OnClick(func() {
+			settingLinkButton("GitHub").Key("feedback").Label("打开问题反馈").OnClick(func() {
 				c.OpenURL("https://github.com/Amamiya23/Lilt/issues")
 			})
 		})
