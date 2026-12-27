@@ -123,7 +123,7 @@ func TestAlbumReleaseInfoHover(t *testing.T) {
 	}
 }
 
-// The info action shares the heart's size and row, even when a short company name would fit inline.
+// The four actions stay on one line, ending with release information beside the heart.
 func TestAlbumReleaseInfoActionLayout(t *testing.T) {
 	switch runtime.GOOS {
 	case "windows", "darwin", "linux":
@@ -136,6 +136,7 @@ func TestAlbumReleaseInfoActionLayout(t *testing.T) {
 		width             float32
 	}{
 		{"wide", "每一首歌，都记录着一段旅程。", 1200},
+		{"desktop-minimum", "", 880},
 		{"narrow", "", 760},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -145,9 +146,17 @@ func TestAlbumReleaseInfoActionLayout(t *testing.T) {
 			a.albums[8].album.Company = company
 			a.albums[8].album.PublishTime = time.Date(2024, 5, 1, 0, 0, 0, 0, time.UTC).UnixMilli()
 			tt := ui.NewTester(a.view, tc.width, height)
+			defer tt.Close()
 			tt.Frame()
+			play := descriptionBox(t, tt, "播放")
+			batch := descriptionBox(t, tt, "批量")
 			favorite := descriptionBox(t, tt, "收藏专辑")
 			info := descriptionBox(t, tt, "发行信息")
+			saveTransitionFrame(t, tt, "album-actions-"+tc.name)
+			if play.X+play.W > batch.X || batch.X+batch.W > favorite.X || info.X+info.W > tc.width ||
+				play.Y < batch.Y || play.Y+play.H > batch.Y+batch.H || batch.Center().Y != info.Center().Y {
+				t.Fatalf("album actions out of order or wrapped: play=%+v batch=%+v heart=%+v info=%+v", play, batch, favorite, info)
+			}
 			if info.W != favorite.W || info.H != favorite.H || info.Y != favorite.Y ||
 				info.W < 40 || info.H < 44 || info.X != favorite.X+favorite.W {
 				t.Fatalf("info action did not align next to the heart: info=%+v heart=%+v", info, favorite)
