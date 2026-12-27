@@ -103,6 +103,7 @@ func (h treeRow[T, K]) toggle() {
 }
 func (h treeRow[T, K]) index() int       { return h.r.index() }
 func (h treeRow[T, K]) selected() bool   { return h.r.selected() }
+func (h treeRow[T, K]) focused() bool    { return h.r.focused() }
 func (h treeRow[T, K]) element() Element { return h.r.element() }
 func (h treeRow[T, K]) arrow() Element   { return h.t.arrowBox(h.r, Box()) }
 
@@ -120,12 +121,13 @@ func newTreeModel[T any, K comparable](c *Context, l *ListElement[treeEntry[T], 
 	l.v.same = func(a, b treeEntry[T]) bool { return a.depth == b.depth && a.kids == b.kids && same(a.item, b.item) }
 	l.v.placed = func(r *vrow[treeEntry[T], K]) {
 		x := e.x(r.node)
-		x.posInSet, x.setSize, x.level = int(r.item.pos)+1, int(r.item.size), int(r.item.depth)+1
+		ac := x.accOf()
+		ac.posInSet, ac.setSize, ac.level = int(r.item.pos)+1, int(r.item.size), int(r.item.depth)+1
 		if r.item.kids {
 			x.states |= platform.AccessExpandable
 		}
 		if l.label != nil {
-			x.label = l.label(r.item)
+			l.nameRow(r)
 		}
 		e.mark(r.node, dirtyAccess)
 	}
@@ -159,7 +161,7 @@ func newTreeModel[T any, K comparable](c *Context, l *ListElement[treeEntry[T], 
 			spare = previous[:0]
 		}
 	}, nil)
-	keys := e.x(l.id).onKey
+	keys := e.x(l.id).more.onKey
 	l.OnKey(func(k KeyEvent) bool { return t.keyDown(k) || keys(k) })
 	return t
 }
@@ -315,10 +317,13 @@ func (t *treeModel[T, K]) indexOf(k K, i int) int {
 // keyDown opens and closes with Right and Left, all inside with
 // treeAllMod.
 func (t *treeModel[T, K]) keyDown(k KeyEvent) bool {
+	l := t.l
+	if t.c.e.focused != l.id && t.c.e.editor() != nil {
+		return false
+	}
 	if k.Mods != 0 && k.Mods != treeAllMod() || k.Key != KeyLeft && k.Key != KeyRight {
 		return false
 	}
-	l := t.l
 	i, ok := l.ch.cursor()
 	if !ok || l.ch.sel == nil {
 		return false
@@ -470,7 +475,8 @@ func (t *TreeElement[T, K]) Prefix(fn func(r TreeRow)) *TreeElement[T, K] {
 	t.tree.prefix = fn
 	// The rows of a tree with a Prefix of its own, without a gap after
 	// it: With leaves a Gap of 0 unset.
-	t.setRowStyle(style.Of(treeRowBase.get(), style.Gap(0), style.Padding(0, 6, 0, 0)))
+	t.rowStyle = style.Of(treeRowBase.get(), style.Gap(0), style.Padding(0, 6, 0, 0))
+	t.setRowStyle()
 	return t
 }
 
@@ -501,6 +507,20 @@ func (t *TreeElement[T, K]) MenuKeepsSelection() *TreeElement[T, K] {
 	return t
 }
 
+// Toggles makes a click on an item take it into the choice or out of
+// it, as a List's Toggles does.
+func (t *TreeElement[T, K]) Toggles() *TreeElement[T, K] {
+	t.ListElement.Toggles()
+	return t
+}
+
+// ToggleAt makes a click on an item toggle it only where fn reports true,
+// as a List's ToggleAt does.
+func (t *TreeElement[T, K]) ToggleAt(fn func(item T, at Point) bool) *TreeElement[T, K] {
+	t.ListElement.ToggleAt(func(e treeEntry[T], at Point) bool { return fn(e.item, at) })
+	return t
+}
+
 // OnActivate runs fn with an item double clicked, or chosen when Enter
 // is pressed.
 func (t *TreeElement[T, K]) OnActivate(fn func(item T)) *TreeElement[T, K] {
@@ -517,6 +537,34 @@ func (t *TreeElement[T, K]) RowLabel(fn func(T) string) *TreeElement[T, K] {
 // RowHeight gives every row the height h, which spares measuring them.
 func (t *TreeElement[T, K]) RowHeight(h float32) *TreeElement[T, K] {
 	t.ListElement.RowHeight(h)
+	return t
+}
+
+// MoveAnimation makes the rows glide to their places as items open and
+// close, as a List's MoveAnimation does.
+func (t *TreeElement[T, K]) MoveAnimation(a Animation) *TreeElement[T, K] {
+	t.ListElement.MoveAnimation(a)
+	return t
+}
+
+// RowStyle styles the rows, over the tree's own row style and Prefix's,
+// as a List's RowStyle does.
+func (t *TreeElement[T, K]) RowStyle(s style.Attr) *TreeElement[T, K] {
+	t.ListElement.RowStyle(s)
+	return t
+}
+
+// EstimatedRowHeight is how high the tree takes rows it has not measured
+// to be, as a List's EstimatedRowHeight does.
+func (t *TreeElement[T, K]) EstimatedRowHeight(h float32) *TreeElement[T, K] {
+	t.ListElement.EstimatedRowHeight(h)
+	return t
+}
+
+// Overscan makes n rows beyond each edge of the view, as a List's
+// Overscan does.
+func (t *TreeElement[T, K]) Overscan(n int) *TreeElement[T, K] {
+	t.ListElement.Overscan(n)
 	return t
 }
 

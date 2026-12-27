@@ -1,7 +1,6 @@
 package app
 
 import (
-	"math"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -12,58 +11,241 @@ import (
 )
 
 const (
-	mobileStatusScrimFeather float32 = 32
-	mobileStatusScrimFade    float32 = 44
-	mobileStatusScrimTint    float32 = 0.16
+	mobileStatusScrimBlurRadius = float32(8)
+	mobileStatusScrimFade       = float32(28)
+	mobileStatusScrimHeroFade   = float32(36)
+	mobileTitleBarHeight        = float32(50)
+	mobileBrowseBarHeight       = float32(52)
+	mobileSearchFieldHeight     = float32(60)
+	mobileSearchTabsHeight      = float32(44)
 )
+
+type mobileStatusScrimOptions struct {
+	scroll    *ui.ScrollState        // static scroll state (used when scrollSig == nil)
+	scrollSig func() *ui.ScrollState // dynamic scroll state provider (e.g. a.pageScrollSignal().Get)
+	barHeight func() float32         // floating top bar height below safe.Top (nil -> 0, status-bar-only)
+	fadeDist  float32                // scroll distance in dp to reach opacity 1 (<=0 -> mobileStatusScrimFade)
+	hidden    func() bool            // optional reactive hide (e.g. when selection bar overlays top)
+}
 
 var (
-	setSystemBarStyle = mygo.SystemBars.SetStyle
-	mobileTabHaptic   = mygo.Haptics.Selection
+	setSystemBarStyle   = mygo.SystemBars.SetStyle
+	mobileTabHaptic     = mygo.Haptics.Selection
+	onMobileStatusScrim func(ui.Element)
 )
 
-func mobileStatusScrimHeight(top float32) float32 {
-	return top + mobileStatusScrimFeather
+var mobileStatusScrimBlurMask = ui.LinearGradient{
+	Angle: 180,
+	Stops: []ui.GradientStop{
+		{Color: white.Alpha(1), At: 0},
+		{Color: white.Alpha(1), At: 0.30},
+		{Color: white.Alpha(1 - smoothstep(0.30, 0.86, 0.44)), At: 0.44},
+		{Color: white.Alpha(1 - smoothstep(0.30, 0.86, 0.58)), At: 0.58},
+		{Color: white.Alpha(1 - smoothstep(0.30, 0.86, 0.72)), At: 0.72},
+		{Color: white.Alpha(1 - smoothstep(0.30, 0.86, 0.80)), At: 0.80},
+		{Color: white.Alpha(0), At: 0.86},
+		{Color: white.Alpha(0), At: 1},
+	},
+}
+
+var mobileStatusScrimStops = [...]struct {
+	at, weight float32
+}{
+	{0.00, 1.00},
+	{0.34, 0.92},
+	{0.56, 0.68},
+	{0.74, 0.38},
+	{0.88, 0.14},
+	{0.95, 0.04},
+	{1.00, 0.00},
+}
+
+func mobileSecondaryTopInset(safe ui.Insets) float32 {
+	return safe.Top + mobileTitleBarHeight
+}
+
+func mobileStatusScrimHeight(safeTop float32) float32 {
+	if safeTop <= 0 {
+		return 0
+	}
+	return safeTop + min(max(0.65*safeTop, 18), 28)
+}
+
+func mobileStatusScrimHeightFor(safeTop, barHeight float32) float32 {
+	if barHeight <= 0 {
+		return mobileStatusScrimHeight(safeTop)
+	}
+	return safeTop + barHeight + min(max(0.42*barHeight, 20), 24)
+}
+
+func mobileStatusScrimBlurGradient(safeTop, barHeight float32) ui.LinearGradient {
+	if barHeight <= 0 {
+		return mobileStatusScrimBlurMask
+	}
+	h := mobileStatusScrimHeightFor(safeTop, barHeight)
+	if h <= 0 {
+		return mobileStatusScrimBlurMask
+	}
+	start := clamp01((safeTop + max(barHeight-10, 0)) / h)
+	end := start + 0.78*(1-start)
+	at := func(u float32) float32 { return start + (end-start)*u }
+	return ui.LinearGradient{
+		Angle: 180,
+		Stops: []ui.GradientStop{
+			{Color: white.Alpha(1), At: 0},
+			{Color: white.Alpha(1), At: start},
+			{Color: white.Alpha(1 - smoothstep(0, 1, 0.25)), At: at(0.25)},
+			{Color: white.Alpha(1 - smoothstep(0, 1, 0.50)), At: at(0.50)},
+			{Color: white.Alpha(1 - smoothstep(0, 1, 0.75)), At: at(0.75)},
+			{Color: white.Alpha(1 - smoothstep(0, 1, 0.88)), At: at(0.88)},
+			{Color: white.Alpha(0), At: end},
+			{Color: white.Alpha(0), At: 1},
+		},
+	}
+}
+
+func mobileStatusScrimTintStops(safeTop, barHeight, maxAlpha float32, bg s.Color) [len(mobileStatusScrimStops)]ui.GradientStop {
+	var stops [len(mobileStatusScrimStops)]ui.GradientStop
+	if barHeight <= 0 {
+		for i, st := range mobileStatusScrimStops {
+			stops[i] = ui.GradientStop{Color: bg.Alpha(maxAlpha * st.weight), At: st.at}
+		}
+		return stops
+	}
+	h := mobileStatusScrimHeightFor(safeTop, barHeight)
+	p := clamp01((safeTop + max(barHeight-10, 0)) / max(h, 1))
+	rem := 1 - p
+	profile := [len(mobileStatusScrimStops)]struct{ at, weight float32 }{
+		{0.00, 1.00},
+		{p, 0.94},
+		{p + 0.30*rem, 0.70},
+		{p + 0.56*rem, 0.38},
+		{p + 0.78*rem, 0.14},
+		{p + 0.91*rem, 0.04},
+		{1.00, 0.00},
+	}
+	for i, st := range profile {
+		stops[i] = ui.GradientStop{Color: bg.Alpha(maxAlpha * st.weight), At: st.at}
+	}
+	return stops
 }
 
 func mobileStatusScrimOpacity(scrollY float32) float32 {
-	return smoothstep(0, mobileStatusScrimFade, scrollY)
+	return mobileStatusScrimOpacityOver(scrollY, mobileStatusScrimFade)
 }
 
-// mobileStatusScrim is the masked blur across the top edge, as on a page
-// whose content scrolls under the status bar: the page's own color at 16%
-// over content blurred by 8 and faded to nothing below the status area.
-// Pages whose header scrolls with the content keep it off at rest and ease
-// it in, so the untouched header stays crisp; pages with a fixed header pass
-// nil and keep it on beneath their controls.
+func mobileStatusScrimOpacityOver(scrollY, dist float32) float32 {
+	if dist <= 0 {
+		dist = mobileStatusScrimFade
+	}
+	return smoothstep(0, dist, max(scrollY, 0))
+}
+
+func mobileStatusScrimMaxAlpha(dark, reduceTransparency bool) float32 {
+	if reduceTransparency {
+		if dark {
+			return 0.92
+		}
+		return 0.96
+	}
+	if dark {
+		return 0.78
+	}
+	return 0.88
+}
+
+// mobileStatusScrim mounts a status-bar-only soft scroll edge driven by scroll.
 func (a *app) mobileStatusScrim(scroll *ui.ScrollState) ui.Element {
-	safe := ui.Current().SafeArea()
+	return a.mobileStatusScrimWith(mobileStatusScrimOptions{scroll: scroll})
+}
+
+// mobileStatusScrimWith renders a soft scroll edge combining a 1-pass feathered
+// backdrop blur with a multi-stop Oklab surface gradient. Both leaves are
+// childless so LiveOpacity skips offscreen group layers and incurs zero GPU
+// work while scrolled to the top or hidden.
+func (a *app) mobileStatusScrimWith(opts mobileStatusScrimOptions) ui.Element {
+	c := ui.Current()
+	safe := c.SafeArea()
+	type scrimProfile struct {
+		safeTop float32
+		barH    float32
+	}
+	readProfile := func() scrimProfile {
+		var bar float32
+		if opts.barHeight != nil {
+			bar = opts.barHeight()
+		}
+		return scrimProfile{safeTop: safe.Get().Top, barH: bar}
+	}
+	height := func() float32 {
+		pr := readProfile()
+		return mobileStatusScrimHeightFor(pr.safeTop, pr.barH)
+	}
+	opacity := func() float32 {
+		if opts.hidden != nil && opts.hidden() {
+			return 0
+		}
+		if height() <= 0 {
+			return 0
+		}
+		var scroll *ui.ScrollState
+		if opts.scrollSig != nil {
+			scroll = opts.scrollSig()
+			if scroll == nil {
+				return 0
+			}
+		} else {
+			scroll = opts.scroll
+		}
+		if scroll == nil {
+			return 1
+		}
+		return mobileStatusScrimOpacityOver(scroll.Y(), opts.fadeDist)
+	}
+	curProfile := readProfile()
 	edge := ui.Box().Key("mobile-status-scrim").PassThrough(true).Style(
 		s.Position(s.Absolute), s.Top(0), s.Left(0), s.Right(0),
-		s.Dynamic(func() s.Attr { return s.Height(mobileStatusScrimHeight(safe.Get().Top)) }),
-		ui.LiveOpacity(func() float32 {
-			if scroll == nil {
-				return 1
+		s.Height(func() s.Length { return s.Px(height()) }),
+	)
+	var blurLeaf, tintLeaf ui.Element
+	edge.Children(func() {
+		blurLeaf = ui.Box().Key("mobile-status-scrim-blur").IgnoreInput(true).Style(
+			s.Position(s.Absolute), s.Top(0), s.Left(0), s.Right(0), s.Bottom(0),
+			ui.LiveOpacity(opacity),
+		).MaterialFunc(func() ui.Material {
+			if c.Preferences().ReduceTransparency {
+				return nil
 			}
-			return mobileStatusScrimOpacity(scroll.Y())
-		}),
-	).Material(glass.Blur{
-		Radius: 8,
-		Mask:   &ui.LinearGradient{From: radixInk, To: s.Transparent, Angle: 180},
-	}).Draw(func(p *ui.Painter, r ui.Rect) {
-		bg := a.pal.bg
-		p.FillGradient(r, ui.LinearGradient{Angle: 180, Stops: []ui.GradientStop{
-			{Color: bg.Alpha(mobileStatusScrimTint), At: 0},
-			{Color: bg.Alpha(mobileStatusScrimTint * 0.75), At: 0.25},
-			{Color: bg.Alpha(mobileStatusScrimTint * 0.5), At: 0.5},
-			{Color: bg.Alpha(mobileStatusScrimTint * 0.25), At: 0.75},
-			{Color: bg.Alpha(0), At: 1},
-		}}, 0)
+			return glass.Blur{Radius: mobileStatusScrimBlurRadius}
+		})
+		blurLeaf.Mask(ui.Mask{Image: mobileStatusScrimBlurGradient(curProfile.safeTop, curProfile.barH)})
+
+		tintLeaf = ui.Box().Key("mobile-status-scrim-tint").IgnoreInput(true).Style(
+			s.Position(s.Absolute), s.Top(0), s.Left(0), s.Right(0), s.Bottom(0),
+			ui.LiveOpacity(opacity),
+		).Draw(func(p *ui.Painter, r ui.Rect) {
+			bg := a.pal.bg
+			maxAlpha := mobileStatusScrimMaxAlpha(a.pal.dark, p.Preferences().ReduceTransparency)
+			stops := mobileStatusScrimTintStops(curProfile.safeTop, curProfile.barH, maxAlpha, bg)
+			p.FillGradient(r, ui.LinearGradient{Angle: 180, Oklab: true, Stops: stops[:]}, 0)
+		})
 	})
-	ui.Effect(func() {
-		a.viewRevision()
-		edge.Repaint()
+	ui.Watch(readProfile, func(next, _ scrimProfile) {
+		curProfile = next
+		blurLeaf.Mask(ui.Mask{Image: mobileStatusScrimBlurGradient(next.safeTop, next.barH)})
+		tintLeaf.Repaint()
 	})
+	ui.Watch(func() struct{ dark, reduce bool } {
+		return struct{ dark, reduce bool }{
+			dark:   c.Theme().Dark,
+			reduce: c.Preferences().ReduceTransparency,
+		}
+	}, func(_, _ struct{ dark, reduce bool }) {
+		tintLeaf.Repaint()
+	})
+	if onMobileStatusScrim != nil {
+		onMobileStatusScrim(edge)
+	}
 	return edge
 }
 
@@ -103,6 +285,7 @@ func (a *app) mobileView() {
 	a.songSheet = ui.NewSignal[*qqmusic.Track](nil)
 	a.playlistSheet = ui.NewSignal[*mobilePlaylistSheetItem](nil)
 	a.mobileClearSheet = ui.NewSignal(mobileClearNone)
+	a.mobileBatchPlSheet = ui.NewSignal(false)
 	mode := ui.NewSignal(0)
 	ui.Watch(a.mobileSystemBarStyle, func(style, _ mygo.BarStyle) { setSystemBarStyle(style) })
 	ui.Watch(func() string {
@@ -118,9 +301,25 @@ func (a *app) mobileView() {
 	})
 	ui.Show(func() bool {
 		a.viewRevision()
-		return a.npOpenTarget() || len(a.history) > 0 || a.route.page == pageSearch && a.route.query != ""
+		return a.selectionActive() || a.npOpenTarget() || len(a.history) > 0 || a.route.page == pageSearch && (a.route.query != "" || a.mobileSearchActive())
 	}, func() {
 		ui.Shortcut(0, ui.KeyBack, func() {
+			if a.selectionConfirmOpen() {
+				a.closeBatchConfirm()
+				return
+			}
+			if a.mobileBatchPlSheet != nil && a.mobileBatchPlSheet.Peek() {
+				a.mobileBatchPlSheet.Set(false)
+				return
+			}
+			if a.selectionActivePeek() {
+				a.exitSelection()
+				return
+			}
+			if a.mobileSearchActive() {
+				a.mobileCancelSearch()
+				return
+			}
 			if a.nowPlaying || len(a.history) > 0 {
 				a.back()
 			} else {
@@ -135,9 +334,44 @@ func (a *app) mobileView() {
 		ui.Column().Style(fullPlaybackLayer(), s.Background(func() s.Color { a.viewRevision(); return a.pal.bg })).Children(func() {
 			a.mobilePageShell().Children(func() {
 				ui.DynamicOn(func() bool { a.viewRevision(); return a.route.page == pageSearch }, func(search bool) {
-					if search {
-						a.mobileSearchField()
+					if !search {
+						return
 					}
+					hasTabs := ui.NewMemo(func() bool {
+						a.viewRevision()
+						return a.route.query != "" && !a.mobileSearchSuggestionsOpen()
+					})
+					a.mobileStatusScrimWith(mobileStatusScrimOptions{
+						scrollSig: a.pageScrollSignal().Get,
+						barHeight: func() float32 {
+							if hasTabs.Get() {
+								return mobileSearchFieldHeight + mobileSearchTabsHeight
+							}
+							return mobileSearchFieldHeight
+						},
+						hidden: a.selectionActive,
+					}).Style(s.ZIndex(1))
+					ui.DynamicOn(a.selectionActive, func(selecting bool) {
+						if selecting {
+							a.mobileSelectionTopBar(true).Style(s.ZIndex(2))
+							return
+						}
+						ui.Column().PassThrough(true).Style(s.Position(s.Absolute), s.Top(0), s.Left(0), s.Right(0), s.ZIndex(2)).Children(func() {
+							a.mobileSearchField()
+							ui.DynamicOn(func() mobileSearchTabsKey {
+								a.viewRevision()
+								return mobileSearchTabsKey{
+									shown: a.route.query != "" && !a.mobileSearchSuggestionsOpen(),
+									kind:  a.route.kind,
+									dark:  a.pal.dark,
+								}
+							}, func(key mobileSearchTabsKey) {
+								if key.shown {
+									a.mobileSearchTabs()
+								}
+							})
+						})
+					})
 				})
 				ui.Column().Style(s.Grow(1), s.MinHeight(0), s.Overflow(s.Clip)).Children(func() {
 					// Keep settings controls mounted when playback or cache usage changes.
@@ -165,24 +399,36 @@ func (a *app) mobileView() {
 							case pageSearch:
 								a.searchPage()
 							default:
+								fade := mobileStatusScrimFade
+								barHeight := func() float32 { return mobileTitleBarHeight }
 								if mobileCollectionHeroPage(a.route.page) {
-									ui.Box().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill)).Children(func() {
-										ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
-											a.renderContent()
-										})
-										a.mobileStatusScrim(nil)
-										a.mobileTitle()
-									})
-								} else {
-									a.mobileTitle()
-									a.renderContent()
+									fade = mobileStatusScrimHeroFade
+									barHeight = nil
 								}
+								ui.Box().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill)).Children(func() {
+									ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+										a.renderContent()
+									})
+									a.mobileStatusScrimWith(mobileStatusScrimOptions{
+										scrollSig: a.pageScrollSignal().Get,
+										barHeight: barHeight,
+										fadeDist:  fade,
+										hidden:    a.selectionActive,
+									})
+									a.mobileTitle()
+								})
 							}
 						})
 					})
 				})
 			})
-			ui.DynamicOn(func() bool { a.viewRevision(); return a.pal.dark }, func(bool) { a.mobileDock(mode) })
+			ui.Show(func() bool {
+				a.viewRevision()
+				return !a.mobileHideDock()
+			}, func() {
+				ui.DynamicOn(func() bool { a.viewRevision(); return a.pal.dark }, func(bool) { a.mobileDock(mode) })
+			})
+			ui.DynamicOn(func() bool { a.viewRevision(); return a.pal.dark }, func(bool) { a.mobileSelectionActionBar() })
 		})
 	})
 	ui.Show(func() bool { return a.npOpenTarget() || reveal.Get() > 0 }, func() {
@@ -191,11 +437,14 @@ func (a *app) mobileView() {
 	a.mobileSongSheet()
 	a.mobilePlaylistSheet()
 	a.mobileClearConfirmationSheet()
+	a.mobileBatchPlaylistSheet()
+	a.mobileBatchConfirmSheet()
 	ui.DynamicOn(func() bool { a.viewRevision(); return a.pal.dark }, func(bool) {
 		a.mobileUpdateSheet()
 		a.loginDialog()
 		a.signOutDialog()
 		a.playlistNameDialog()
+		a.playlistEditorDialog()
 		a.deletePlaylistDialog()
 	})
 	ui.Watch(a.viewRevision, func(_, _ uint64) {
@@ -253,14 +502,20 @@ func (a *app) mobilePageShell() ui.Element {
 func (a *app) mobileTitle() {
 	safe := ui.Current().SafeArea()
 	if mobileCollectionHeroPage(a.route.page) {
-		ui.Column().PassThrough(true).Style(
-			s.Position(s.Absolute), s.Top(0), s.Left(0), s.Right(0),
-			s.Dynamic(func() s.Attr { return s.Padding(safe.Get().Top, 0, 0, 0) }),
-		).Children(func() {
-			ui.Row().PassThrough(true).Style(s.Align(s.Center), s.Height(50), s.Padding(0, 6)).Children(func() {
-				a.mobileHeaderAction(iconBack, "返回", a.back)
-				ui.Spacer()
-				a.mobileCollectionTopAction()
+		ui.DynamicOn(a.selectionActive, func(selecting bool) {
+			if selecting {
+				a.mobileSelectionTopBar(true)
+				return
+			}
+			ui.Column().PassThrough(true).Style(
+				s.Position(s.Absolute), s.Top(0), s.Left(0), s.Right(0),
+				s.Dynamic(func() s.Attr { return s.Padding(safe.Get().Top, 0, 0, 0) }),
+			).Children(func() {
+				ui.Row().PassThrough(true).Style(s.Align(s.Center), s.Height(mobileTitleBarHeight), s.Padding(0, 6)).Children(func() {
+					a.mobileHeaderAction(iconBack, "返回", a.back)
+					ui.Spacer()
+					a.mobileCollectionTopAction()
+				})
 			})
 		})
 		return
@@ -269,13 +524,22 @@ func (a *app) mobileTitle() {
 	if a.route.page == pagePlaylist && a.isLikedPlaylist(a.route.id) {
 		title = "我喜欢"
 	}
-	ui.Column().Style(s.Dynamic(func() s.Attr { return s.Padding(safe.Get().Top, 0, 0, 0) })).Children(func() {
-		ui.Row().Style(s.Align(s.Center), s.Height(50), s.Padding(0, 6)).Children(func() {
-			iconButton(iconBack, 21, a.pal.text, "返回").Style(s.Width(44), s.Height(44)).OnClick(a.back)
-			ui.Text(title).Style(s.Grow(1), s.TextAlign(s.Center), s.FontSize(17), s.FontWeight(700))
-			if !a.mobileTitleTrailing() {
-				ui.Box().Style(s.Width(44))
-			}
+	ui.DynamicOn(a.selectionActive, func(selecting bool) {
+		if selecting {
+			a.mobileSelectionTopBar(true)
+			return
+		}
+		ui.Column().PassThrough(true).Style(
+			s.Position(s.Absolute), s.Top(0), s.Left(0), s.Right(0),
+			s.Dynamic(func() s.Attr { return s.Padding(safe.Get().Top, 0, 0, 0) }),
+		).Children(func() {
+			ui.Row().PassThrough(true).Style(s.Align(s.Center), s.Height(mobileTitleBarHeight), s.Padding(0, 6)).Children(func() {
+				iconButton(iconBack, 21, a.pal.text, "返回").Style(s.Width(44), s.Height(44)).OnClick(a.back)
+				ui.Text(title).Style(s.Grow(1), s.TextAlign(s.Center), s.FontSize(17), s.FontWeight(700))
+				if !a.mobileTitleTrailing() {
+					ui.Box().Style(s.Width(44))
+				}
+			})
 		})
 	})
 }
@@ -295,8 +559,25 @@ func (a *app) mobileBottomInset() float32 {
 	return float32(mobileBarHeight + mobileBottom + 14)
 }
 
+func (a *app) mobileSearchBarHeight() float32 {
+	if a.route.query != "" && !a.mobileSearchSuggestionsOpen() {
+		return mobileSearchFieldHeight + mobileSearchTabsHeight
+	}
+	return mobileSearchFieldHeight
+}
+
 func (a *app) mobileInsets() (top, bottom float32) {
-	return 0, a.mobileBottomInset() + ui.Current().SafeArea().Get().Bottom
+	safe := ui.Current().SafeArea().Get()
+	switch a.route.page {
+	case pageHome, pageCharts, pageLibrary, pageSquare, pageSettings,
+		pagePlaylist, pageAlbum, pageArtist, pageDaily:
+		top = 0
+	case pageSearch:
+		top = safe.Top + a.mobileSearchBarHeight()
+	default:
+		top = mobileSecondaryTopInset(safe)
+	}
+	return top, a.mobileBottomInset() + safe.Bottom
 }
 
 func (a *app) mobileListInset() float32 {
@@ -305,6 +586,9 @@ func (a *app) mobileListInset() float32 {
 
 func (a *app) mobileToastInsets(npOpen bool) (left, bottom float32) {
 	if !npOpen {
+		if a.selectionActivePeek() {
+			return 0, a.mobileSelectionBottomInset()
+		}
 		return 0, a.mobileBottomInset()
 	}
 	return 0, 80
@@ -314,12 +598,32 @@ func (a *app) mobileDialogBack(panel ui.Element, close func()) {
 	panel.OverlayShortcut(0, ui.KeyBack, close)
 }
 
+// mobileFloatingCardStyle styles an elevated mobile card: pure white with a
+// gossamer rim and diffuse shadow on the light canvas, and a raised sage
+// surface in dark mode.
+func mobileFloatingCardStyle(dark bool, radius float32) s.Attr {
+	if dark {
+		return s.Of(
+			s.Radius(radius),
+			s.Background(radixSage(true, 2)),
+			s.BorderWidth(1), s.BorderColor(white.Alpha(0.08)),
+			s.Shadow(s.BoxShadow{Y: 6, Blur: 22, Spread: -6, Color: radixInk.Alpha(0.24)}),
+		)
+	}
+	return s.Of(
+		s.Radius(radius),
+		s.Background(radixPaper),
+		s.BorderWidth(1), s.BorderColor(radixInk.Alpha(0.055)),
+		s.Shadow(s.BoxShadow{Y: 4, Blur: 20, Spread: -4, Color: radixInk.Alpha(0.058)}),
+	)
+}
+
 // mobileHeaderAction is the circular elevated button at the right of a root
 // mobile header, shared by Library's settings and collection headers.
 func (a *app) mobileHeaderAction(icon *ui.SVG, label string, onClick func(), tint ...s.Color) ui.Element {
 	p := a.pal
-	fill, rim := radixPaper.Alpha(0.94), radixSage(false, 5)
-	shadow := s.BoxShadow{Y: 3, Blur: 10, Spread: -3, Color: radixInk.Alpha(0.10)}
+	fill, rim := radixPaper.Alpha(0.94), radixInk.Alpha(0.06)
+	shadow := s.BoxShadow{Y: 3, Blur: 12, Spread: -3, Color: radixInk.Alpha(0.08)}
 	if p.dark {
 		fill, rim = radixSage(true, 3).Alpha(0.92), white.Alpha(0.14)
 		shadow = s.BoxShadow{Y: 4, Blur: 12, Spread: -3, Color: radixInk.Alpha(0.28)}
@@ -370,6 +674,9 @@ func (a *app) mobileTitleTrailing() bool {
 		})
 		return true
 	case pageLocal:
+		if a.route.tab == localDownloading {
+			return false
+		}
 		rows, _ := a.localTrackData(a.route.tab)
 		if len(rows) == 0 {
 			return false
@@ -524,6 +831,10 @@ func (a *app) mobileNav(morph *ui.Animated, liquid bool) {
 			if focus && i < len(buttons) {
 				buttons[i].Focus()
 			}
+			if mobileTabs[i].page == pageSearch {
+				a.openSearch()
+				return
+			}
 			a.switchRoot(route{page: mobileTabs[i].page})
 		}
 		track := ui.Row().Role(ui.RoleTabList).Label("底部导航").FocusGroup(ui.Horizontal).Style(s.Width(func() s.Length { return s.Px(buttonWidth() * float32(len(mobileTabs))) }), s.Height(s.Fill), s.Align(s.Stretch))
@@ -569,7 +880,7 @@ func (a *app) mobileNav(morph *ui.Animated, liquid bool) {
 			}
 			rest := ui.Box().PassThrough(true).Style(s.Position(s.Absolute), s.Top(0), s.Bottom(0), s.Left(0), s.Width(func() s.Length { return s.Px(buttonWidth()) }), s.Radius(22), s.BorderWidth(0), ui.LivePose(lensPose), ui.LiveOpacity(restOpacity))
 			if liquid {
-				rest.Material(glass.Glass{Tint: mobileDockRestTint(p.dark)})
+				rest.Material(glass.Glass{Tint: greenGlassTint(p.dark)})
 			} else {
 				rest.Style(s.Background(pill))
 			}
@@ -615,17 +926,36 @@ func (a *app) mobileNav(morph *ui.Animated, liquid bool) {
 				button.OnClick(func() {
 					choose(i, false)
 				}).Children(func() {
-					icon := ui.Icon(func() *ui.SVG {
-						if focused() {
-							return tab.activeIcon
+					renderIcon := func() {
+						icon := ui.Icon(func() *ui.SVG {
+							if focused() {
+								return tab.activeIcon
+							}
+							return tab.icon
+						}).Style(s.Width(21), s.Height(21))
+						if liquid {
+							icon.Style(ui.LivePose(func() s.Transform {
+								return s.Transform{Scale: 1 + mobileDockIconPress*iconPress[i].Get()}
+							}))
 						}
-						return tab.icon
-					}).Style(s.Width(21), s.Height(21))
-					if liquid {
-						icon.Style(ui.LivePose(func() s.Transform {
-							return s.Transform{Scale: 1 + mobileDockIconPress*iconPress[i].Get()}
-						}))
 					}
+					if tab.page == pageLibrary {
+						ui.Box().Style(s.Width(21), s.Height(21), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+							renderIcon()
+							ui.Show(func() bool {
+								a.downloadRevision()
+								return a.downloads != nil && a.downloads.ActiveTaskCount() > 0
+							}, func() {
+								ui.Box().IgnoreInput(true).Style(
+									s.Position(s.Absolute), s.Top(-2), s.Right(-3),
+									s.Width(7), s.Height(7), s.Radius(999),
+									s.Background(radixGreen(p.dark, 9)),
+								)
+							})
+						})
+						return
+					}
+					renderIcon()
 				})
 				buttons[i] = button
 			}
@@ -678,12 +1008,17 @@ func (a *app) mobileNav(morph *ui.Animated, liquid bool) {
 
 func (a *app) mobileMini(mode *ui.Signal[int], morph *ui.Animated, liquid bool) {
 	c, p := ui.Current(), a.pal
-	pos := a.playbackPosition()
 	body := func() {
 		area := ui.ButtonBase().Label("正在播放").Style(s.Grow(1), s.MinWidth(0), s.Height(s.Fill), s.Overflow(s.Clip))
-		offset := a.mobileMiniSwipe(area, func() { a.setNowPlaying(true) })
+		offset, areaPress := a.mobileMiniSwipe(area, func() { a.setNowPlaying(true) })
 		area.Children(func() {
-			ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Gap(8), ui.LivePose(func() s.Transform { return s.Transform{X: offset.Get()} }), ui.LiveOpacity(func() float32 { return 1 - .35*clamp01(abs32(offset.Get())/100) })).Children(func() {
+			ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Gap(8), ui.LivePose(func() s.Transform {
+				scale := float32(1)
+				if !c.Preferences().ReduceMotion {
+					scale = 1 - .025*clamp01(areaPress.Get())
+				}
+				return s.Transform{X: offset.Get(), Scale: scale}
+			}), ui.LiveOpacity(func() float32 { return 1 - .35*clamp01(abs32(offset.Get())/100) })).Children(func() {
 				ui.Dynamic(func() {
 					a.viewRevision()
 					tr := a.pl.Current()
@@ -704,52 +1039,7 @@ func (a *app) mobileMini(mode *ui.Signal[int], morph *ui.Animated, liquid bool) 
 				})
 			})
 		})
-		play := ui.ButtonBase().Label(func() string {
-			a.viewRevision()
-			if a.pl.Playing() {
-				return "暂停"
-			}
-			return "播放"
-		}).Style(s.Width(36), s.Height(36), s.Radius(18), s.NoShrink(true), s.Align(s.Center), s.Justify(s.Center), s.Pressed(s.Scale(.94)))
-		play.OnClick(a.action(a.pl.TogglePlay))
-		play.Children(func() {
-			ui.DynamicOn(func() bool { a.viewRevision(); return a.pl.Playing() }, func(playing bool) {
-				icon := iconPlay
-				margin := s.Margin(0, 0, 0, 2)
-				if playing {
-					icon = iconPause
-					margin = s.Margin(0, 0, 0, 0)
-				}
-				ui.Icon(icon).Style(s.Width(13), s.Height(13), margin)
-			})
-		})
-		play.Draw(func(pr *ui.Painter, r ui.Rect) {
-			cx, cy := r.X+r.W/2, r.Y+r.H/2
-			radius := r.W/2 - 1
-			pr.StrokePath((&ui.Path{}).Circle(cx, cy, radius), 2, p.muted.Alpha(.18))
-			progress := clamp01(float32(pos.Peek()) / float32(max(1, a.pl.Duration())))
-			if progress <= 0 {
-				return
-			}
-			path := &ui.Path{}
-			start, sweep := -math.Pi/2, float64(progress)*2*math.Pi
-			const steps = 64
-			for i := 0; i <= steps; i++ {
-				angle := start + sweep*float64(i)/steps
-				x, y := cx+radius*float32(math.Cos(angle)), cy+radius*float32(math.Sin(angle))
-				if i == 0 {
-					path.MoveTo(x, y)
-				} else {
-					path.LineTo(x, y)
-				}
-			}
-			pr.StrokePath(path, 2, p.accent)
-		})
-		ui.Effect(func() {
-			a.viewRevision()
-			pos.Get()
-			play.Repaint()
-		})
+		a.mobileMiniPlayButton()
 	}
 	miniStyle := []s.Attr{s.Gap(4), s.NoShrink(true), s.Width(func() s.Length {
 		w := c.Size().Get().Width
@@ -761,11 +1051,11 @@ func (a *app) mobileMini(mode *ui.Signal[int], morph *ui.Animated, liquid bool) 
 		ui.Animate(&ui.Transition{Animation: playerSpring, Size: true, Pose: true, Opacity: true})}
 	var mini ui.Element
 	if liquid {
-		surfaceStyle := append([]s.Attr{s.Height(mobileBarHeight), s.Padding(0, 7, 0, 8), s.Align(s.Center), s.Radius(mobileBarHeight / 2), s.BorderWidth(1), s.BorderColor(mobileLiquidBorder(p.dark))}, miniStyle...)
-		mini = ui.Row().Style(surfaceStyle...)
-		mini.Material(glass.Glass{Interactive: true}).Children(body)
+		surfaceStyle := append([]s.Attr{s.Height(mobileBarHeight), s.Padding(0, 9, 0, 8), s.Align(s.Center), s.Radius(mobileBarHeight / 2), s.BorderWidth(1), s.BorderColor(mobileLiquidBorder(p.dark))}, miniStyle...)
+		mini = ui.Row().Style(surfaceStyle...).Material(glass.Glass{})
+		mini.Children(body)
 	} else {
-		mini = a.mobileGlass(p.dark, mobileBarHeight/2, s.Padding(0, 7, 0, 8), body)
+		mini = a.mobileGlass(p.dark, mobileBarHeight/2, s.Padding(0, 9, 0, 8), body)
 		mini.Style(miniStyle...)
 	}
 	mini.IgnoreInput(func() bool { return morph.Get() < .98 })
@@ -778,9 +1068,10 @@ func mobileLiquidBorder(dark bool) s.Color {
 	return radixSage(false, 7).Alpha(.86)
 }
 
-func (a *app) mobileMiniSwipe(area ui.Element, tap func()) *ui.Animated {
+func (a *app) mobileMiniSwipe(area ui.Element, tap func()) (*ui.Animated, *ui.Animated) {
 	c := ui.Current()
 	offset := ui.NewAnimated(0, playerSpring)
+	pressed := ui.NewAnimated(0, mobileDockPressMotion)
 	var start ui.Point
 	var lastMove time.Time
 	var dragged bool
@@ -794,15 +1085,28 @@ func (a *app) mobileMiniSwipe(area ui.Element, tap func()) *ui.Animated {
 			offset.Set(0)
 		}
 	}
+	releasePress := func() {
+		if c.Preferences().ReduceMotion {
+			pressed.Jump(0)
+		} else {
+			pressed.Set(0)
+		}
+	}
 	area.DragAxis(s.Horizontal).OnPointer(func(ev ui.PointerEvent) {
 		dx, dy := ev.Window.X-start.X, ev.Window.Y-start.Y
 		switch ev.Kind {
 		case ui.PointerPress:
 			start, dragged = ev.Window, false
 			offset.Jump(0)
+			if !c.Preferences().ReduceMotion {
+				pressed.Set(1)
+			}
 		case ui.PointerMove:
 			if !dragged && (abs32(dx) < 8 || abs32(dx) <= abs32(dy)) {
 				return
+			}
+			if !dragged {
+				releasePress()
 			}
 			dragged = true
 			limit := float32(64)
@@ -812,6 +1116,7 @@ func (a *app) mobileMiniSwipe(area ui.Element, tap func()) *ui.Animated {
 			offset.Jump(ui.Rubberband(dx, -limit, limit, 96))
 			lastMove = c.Now()
 		case ui.PointerRelease:
+			releasePress()
 			if !dragged {
 				return
 			}
@@ -831,6 +1136,7 @@ func (a *app) mobileMiniSwipe(area ui.Element, tap func()) *ui.Animated {
 			}
 			settle()
 		case ui.PointerCancel:
+			releasePress()
 			if dragged {
 				settle()
 			}
@@ -840,7 +1146,7 @@ func (a *app) mobileMiniSwipe(area ui.Element, tap func()) *ui.Animated {
 			tap()
 		}
 	})
-	return offset
+	return offset, pressed
 }
 
 func (a *app) mobileSearchRoute(r route) {
@@ -852,12 +1158,17 @@ func (a *app) mobileSearchRoute(r route) {
 	}
 }
 
-func (a *app) mobileSearchHistoryBottom() float32 {
-	return a.mobileBottomInset()
+// mobileJumpToPlaylistTrack opens a playlist at one of its songs while keeping
+// the search page in history, so Back returns there.
+func (a *app) mobileJumpToPlaylistTrack(playlistID, trackID int64) {
+	a.trackLocate = &trackLocateTarget{playlistID: playlistID, trackID: trackID}
+	a.open(route{page: pagePlaylist, id: playlistID})
 }
 
-func (a *app) mobileSearchHistoryPadding() s.Attr {
-	return s.Padding(8, 12)
+type mobileSearchTabsKey struct {
+	shown bool
+	kind  qqmusic.SearchType
+	dark  bool
 }
 
 func (a *app) mobileSearchField() {
@@ -866,30 +1177,99 @@ func (a *app) mobileSearchField() {
 		a.searchDraft = ui.NewSignal(a.query)
 	}
 	draft := a.searchDraft
-	ui.Row().Style(s.Dynamic(func() s.Attr { return s.Margin(10+safe.Get().Top, 16, 10, 16) }), s.Height(46), s.Align(s.Center), s.Gap(8)).Children(func() {
-		field := ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Padding(0, 6, 0, 16), s.Height(46), s.Align(s.Center), s.Gap(10), s.Radius(24), s.Background(func() s.Color { a.viewRevision(); return radixSage(a.pal.dark, 3) }))
-		field.Children(func() {
-			ui.Icon(iconSearch).Style(s.Width(17), s.Height(17))
-			input := ui.TextInputBase(draft).Placeholder("搜索").ReturnKey(ui.ReturnSearch)
-			input.Style(s.Grow(1), s.MinWidth(0), s.Height(44), s.FontSize(16))
-			input.OnSubmit(a.action(func() { field.Focus(); a.search(draft.Peek()) }))
-			ui.Show(func() bool { return draft.Get() != "" }, func() {
-				ui.ButtonBase().Label("清空搜索").Style(
-					s.Width(44), s.Height(44), s.NoShrink(true), s.Radius(999),
-					s.Align(s.Center), s.Justify(s.Center), s.Background(s.Transparent),
-					s.Pressed(s.Opacity(.72), s.Scale(.92)),
-					ui.Animate(&ui.Transition{Animation: ui.Snappy, Colors: true, Pose: true}),
-				).OnClick(func() { a.show(route{page: pageSearch}); input.Focus() }).Children(func() {
-					ui.Box().Style(
-						s.Width(28), s.Height(28), s.Radius(999),
-						s.Align(s.Center), s.Justify(s.Center),
-						s.Background(func() s.Color { a.viewRevision(); return radixSage(a.pal.dark, 5) }),
-					).Children(func() {
-						ui.Icon(iconX).Style(
-							s.Width(14), s.Height(14),
-							s.TextColor(func() s.Color { a.viewRevision(); return radixSage(a.pal.dark, 11) }),
-						)
+	ui.Column().PassThrough(true).Style(s.Width(s.Fill)).Children(func() {
+		// Sibling focus target outside the field so submitting, cancelling or
+		// scrolling suggestions blurs the input and closes the soft keyboard.
+		ui.Box().Focusable().FocusRing(false).Ref(&a.searchFocus).Style(s.Width(0), s.Height(0))
+		ui.Row().PassThrough(true).Style(
+			s.Dynamic(func() s.Attr { return s.Margin(10+safe.Get().Top, 16, 6, 16) }),
+			s.Height(44), s.Align(s.Center), s.Gap(10),
+		).Children(func() {
+			field := ui.Row().Style(
+				s.Grow(1), s.MinWidth(0), s.Padding(0, 4, 0, 14), s.Height(44), s.Align(s.Center), s.Gap(8), s.Radius(22),
+				s.BorderWidth(1),
+				s.Background(func() s.Color {
+					a.viewRevision()
+					if a.mobileSuggest.focused {
+						if a.pal.dark {
+							return radixSage(true, 3)
+						}
+						return radixPaper
+					}
+					if a.pal.dark {
+						return radixPaper.Alpha(0.06)
+					}
+					return a.pal.hover
+				}),
+				s.BorderColor(func() s.Color {
+					a.viewRevision()
+					if a.mobileSuggest.focused {
+						return a.pal.accent.Alpha(0.45)
+					}
+					if a.pal.dark {
+						return radixPaper.Alpha(0.08)
+					}
+					return radixInk.Alpha(0.05)
+				}),
+				ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: 140 * time.Millisecond}, Colors: true}),
+			)
+			field.Children(func() {
+				ui.Icon(iconSearch).Style(s.Width(16), s.Height(16), s.NoShrink(true), s.TextColor(func() s.Color {
+					a.viewRevision()
+					if a.mobileSuggest.focused {
+						return radixGreen(a.pal.dark, 11)
+					}
+					return a.pal.muted
+				}))
+				input := ui.TextInputBase(draft).Placeholder("搜索").ReturnKey(ui.ReturnSearch)
+				// Undo can restore the draft without firing the input's OnChange.
+				ui.Watch(draft.Get, func(q, _ string) {
+					a.query = q
+					a.mobileSuggestChanged(q)
+				})
+				input.OnFocus(func(on bool) { a.mobileSuggestFocus(on) })
+				input.OnTextKey(a.mobileSuggestKey)
+				input.OnSubmit(a.action(func() { a.mobileSearchSubmit(input) }))
+				a.searchInput = input
+				input.Key("search").Ref(&a.searchBox).Label("搜索输入框").Style(s.Grow(1), s.MinWidth(0), s.Height(42), s.FontSize(15.5))
+				ui.Show(func() bool { return draft.Get() != "" }, func() {
+					ui.ButtonBase().Label("清空搜索").KeepFocus().FocusRing(false).Style(
+						s.Width(40), s.Height(40), s.NoShrink(true), s.Radius(999),
+						s.Align(s.Center), s.Justify(s.Center), s.Background(s.Transparent),
+						s.Pressed(s.Opacity(.72), s.Scale(.92)),
+						ui.Animate(&ui.Transition{Animation: ui.Snappy, Colors: true, Pose: true}),
+					).OnClick(a.action(func() { a.mobileClearSearch(input) })).Children(func() {
+						ui.Box().Style(
+							s.Width(20), s.Height(20), s.Radius(999),
+							s.Align(s.Center), s.Justify(s.Center),
+							s.Background(func() s.Color { a.viewRevision(); return radixSage(a.pal.dark, 6) }),
+						).Children(func() {
+							ui.Icon(iconX).Style(
+								s.Width(11), s.Height(11),
+								s.TextColor(func() s.Color { a.viewRevision(); return radixSage(a.pal.dark, 11) }),
+							)
+						})
 					})
+				})
+				ui.OnCleanup(func() {
+					a.mobileSuggestLeave()
+					a.dismissSuggestions()
+				})
+			})
+			ui.Show(func() bool {
+				a.viewRevision()
+				return a.mobileSearchActive()
+			}, func() {
+				ui.ButtonBase().Label("取消").FocusRing(false).Style(
+					s.Height(44), s.Padding(0, 4), s.NoShrink(true),
+					s.Align(s.Center), s.Justify(s.Center),
+					s.Pressed(s.Opacity(.55)),
+					ui.Animate(&ui.Transition{Animation: ui.Snappy, Colors: true}),
+				).OnClick(a.action(a.mobileCancelSearch)).Children(func() {
+					ui.Text("取消").Style(
+						s.FontSize(15), s.FontWeight(500),
+						s.TextColor(func() s.Color { a.viewRevision(); return radixGreen(a.pal.dark, 11) }),
+					)
 				})
 			})
 		})
@@ -900,14 +1280,16 @@ func (a *app) mobileSearchTabs() {
 	if a.route.query == "" {
 		return
 	}
-	ui.Row().Style(s.Padding(0, 10), s.Height(44), s.Align(s.Center)).Children(func() {
-		for _, tab := range searchKinds {
-			selected := tab.kind == a.route.kind
-			b := ui.ButtonBase().Label(tab.label).AccessSelected(selected).Style(s.Height(36), s.Grow(1), s.Align(s.Center), s.Justify(s.Center), s.Radius(18))
-			if selected {
-				b.Style(s.Background(radixGreen(a.pal.dark, 3)), s.TextColor(radixGreen(a.pal.dark, 11)))
+	ui.Show(func() bool { return !a.selectionActive() }, func() {
+		ui.Row().PassThrough(true).Style(s.Padding(0, 10), s.Height(mobileSearchTabsHeight), s.Align(s.Center)).Children(func() {
+			for _, tab := range searchKinds {
+				selected := tab.kind == a.route.kind
+				b := ui.ButtonBase().Label(tab.label).AccessSelected(selected).Style(s.Height(36), s.Grow(1), s.Align(s.Center), s.Justify(s.Center), s.Radius(18))
+				if selected {
+					b.Style(s.Background(radixGreen(a.pal.dark, 3)), s.TextColor(radixGreen(a.pal.dark, 11)))
+				}
+				b.OnClick(func() { a.searchTab(tab.kind) }).Children(func() { ui.Text(tab.label).Style(s.FontSize(13), s.FontWeight(600)) })
 			}
-			b.OnClick(func() { a.searchTab(tab.kind) }).Children(func() { ui.Text(tab.label).Style(s.FontSize(13), s.FontWeight(600)) })
-		}
+		})
 	})
 }

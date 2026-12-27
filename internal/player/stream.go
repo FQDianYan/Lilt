@@ -11,6 +11,7 @@ import (
 	"math/cmplx"
 	"net/http"
 	"os"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -47,16 +48,30 @@ type download struct {
 	keepOpen  func(part *os.File, n int64) (*os.File, string, bool, error)
 	afterKeep func(string)
 	// The file is released once playback closes and the fetch has ended.
-	fetching bool
-	closed   bool
-	released chan struct{}
+	fetching       bool
+	closed         bool
+	released       chan struct{}
+	onProgress     func(done, total int64)
+	lastProgressAt time.Time
 }
 
 const (
-	streamHeaderTimeout = 15 * time.Second
-	streamReadTimeout   = 25 * time.Second
-	maxMemoryDownload   = 64 << 20
+	streamHeaderTimeout      = 15 * time.Second
+	streamReadTimeout        = 25 * time.Second
+	maxMemoryDownload        = 64 << 20
+	downloadProgressInterval = 120 * time.Millisecond
 )
+
+const isMobilePlatform = runtime.GOOS == "android" || runtime.GOOS == "ios"
+
+// Desktop keeps a 256 KiB read buffer to reduce disk I/O syscalls during
+// compiler/linker bursts; mobile keeps 64 KiB to match its 1-second predecode.
+func streamReadBufferSize() int {
+	if isMobilePlatform {
+		return 64 << 10
+	}
+	return 256 << 10
+}
 
 var streamHTTP = func() *http.Client {
 	transport := network.DefaultTransport().Clone()
@@ -72,12 +87,16 @@ var (
 // startDownload fetches url, of size bytes if known, into part, a file
 // that keep keeps once it has all come in: or into memory, without one.
 func startDownload(ctx context.Context, url string, size int64, part *os.File, keep func(string, int64) (string, bool), afterKeep func(string)) *download {
-	return startDownloadWith(ctx, url, size, part, keep, nil, afterKeep)
+	return startDownloadWithProgress(ctx, url, size, part, keep, nil, afterKeep, nil)
 }
 
 func startDownloadWith(ctx context.Context, url string, size int64, part *os.File, keep func(string, int64) (string, bool), keepOpen func(*os.File, int64) (*os.File, string, bool, error), afterKeep func(string)) *download {
+	return startDownloadWithProgress(ctx, url, size, part, keep, keepOpen, afterKeep, nil)
+}
+
+func startDownloadWithProgress(ctx context.Context, url string, size int64, part *os.File, keep func(string, int64) (string, bool), keepOpen func(*os.File, int64) (*os.File, string, bool, error), afterKeep func(string), onProgress func(done, total int64)) *download {
 	ctx, cancel := context.WithCancel(ctx)
-	d := &download{size: size, cancel: cancel, fetching: true, released: make(chan struct{})}
+	d := &download{size: size, cancel: cancel, fetching: true, released: make(chan struct{}), onProgress: onProgress}
 	d.cond.L = &d.mu
 	switch {
 	case part != nil:
@@ -163,6 +182,18 @@ func (d *download) run(ctx context.Context, url string) {
 		finish(errDownloadMemoryLimit)
 		return
 	}
+	total := d.size
+	if total <= 0 {
+		if res.ContentLength > 0 {
+			total = res.ContentLength
+		} else {
+			total = -1
+		}
+	}
+	if d.onProgress != nil {
+		d.lastProgressAt = time.Now()
+		d.onProgress(0, total)
+	}
 	buf := make([]byte, 64<<10)
 	// Only time the body while waiting for bytes, so a healthy download has
 	// no overall deadline and a slow disk cannot trip the read timer.
@@ -184,6 +215,13 @@ func (d *download) run(ctx context.Context, url string) {
 			if writeErr := d.write(buf[:n]); writeErr != nil {
 				finish(writeErr)
 				return
+			}
+			if d.onProgress != nil {
+				now := time.Now()
+				if err == io.EOF || (total > 0 && d.n >= total) || now.Sub(d.lastProgressAt) >= downloadProgressInterval {
+					d.lastProgressAt = now
+					d.onProgress(d.n, total)
+				}
 			}
 		}
 		if err == io.EOF {
@@ -497,7 +535,7 @@ type mp3Stream struct {
 }
 
 func openMP3Stream(dl *download, durationMs int64) (*mp3Stream, error) {
-	dec, err := gomp3.NewDecoder(bufio.NewReaderSize(&downloadReader{d: dl}, 64<<10))
+	dec, err := gomp3.NewDecoder(bufio.NewReaderSize(&downloadReader{d: dl}, streamReadBufferSize()))
 	if err != nil {
 		return nil, err
 	}
@@ -573,7 +611,7 @@ func (s *mp3Stream) SetPosition(frame int64) error {
 		off = s.start + int64(float64(size-s.start)*float64(from)/float64(s.frames))
 		off = findFrame(s.dl, off)
 	}
-	dec, err := gomp3.NewDecoder(bufio.NewReaderSize(&downloadReader{d: s.dl, pos: off}, 64<<10))
+	dec, err := gomp3.NewDecoder(bufio.NewReaderSize(&downloadReader{d: s.dl, pos: off}, streamReadBufferSize()))
 	if err != nil {
 		return err
 	}
@@ -654,8 +692,9 @@ func frameSize(b []byte) int {
 const (
 	fftSize = 1024
 	Bands   = 24
-	// MyGo decodes a second ahead and holds another 250 ms in the output.
-	// Two seconds plus four chunks cover both, independently of song length.
+	// MyGo decodes up to two seconds ahead on desktop and holds another 250 ms
+	// in the output. Three seconds plus four chunks cover both, independently
+	// of song length.
 	// The cap covers even the largest 20-bit FLAC sample rate's predecode
 	// and output delay, while keeping the slots below 8.3 MiB at any rate.
 	maxSpectrumChunks = 2048
@@ -687,7 +726,13 @@ type spectrum struct {
 }
 
 func newSpectrum(rate int) *spectrum {
-	n := min(maxSpectrumChunks, max(8, rate*2/fftSize+4))
+	// Desktop predecodes up to 2s (up to 384 kHz) plus 250ms output delay;
+	// mobile predecodes 1s plus 250ms. Keep 3s on desktop (2s on mobile).
+	windowSec := 3
+	if isMobilePlatform {
+		windowSec = 2
+	}
+	n := min(maxSpectrumChunks, max(8, rate*windowSec/fftSize+4))
 	s := &spectrum{chunks: make([]spectrumChunk, n), acc: make([]float32, 0, fftSize), accAt: -1, requested: -1,
 		lastAt: -1, maxLag: max(4, int64(rate)/fftSize/10+1)}
 	for i := range s.chunks {

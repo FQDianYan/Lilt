@@ -3,10 +3,17 @@ package audio
 import (
 	"math"
 	"slices"
+	"sync/atomic"
+	"time"
 )
 
 // voices are the voices playing, or fading out, under mu.
-var voices []*voice
+// trailing holds recently retired voices whose queued audio is still playing
+// in the output device so their atomic Position() keeps advancing until heard.
+var (
+	voices   []*voice
+	trailing []*voice
+)
 
 // The rates the output may open at: what the system's devices take.
 const (
@@ -72,6 +79,7 @@ func setHeld(n int64) {
 	defer mu.Unlock()
 	if !testMode {
 		held, unheard = n, 0
+		syncAllPosLocked()
 	}
 }
 
@@ -176,6 +184,63 @@ type voice struct {
 	finishing bool  // natural EOF rendered, waiting for the device to play its tail
 	finishOut int64 // output frame after the final source frame
 	mixedRate int   // session rate at which this voice last rendered source frames
+
+	// Cached atomic snapshots updated under mu so Position and Playing never
+	// contend with the real-time audio thread for mu.
+	posNS         atomic.Int64
+	playingAtomic atomic.Bool
+}
+
+func (v *voice) setPlayingLocked(on bool) {
+	v.playing = on
+	v.playingAtomic.Store(on)
+}
+
+func (v *voice) storePos(srcFrame float64) {
+	v.posNS.Store(int64(time.Duration(v.position(srcFrame) / v.rate * float64(time.Second))))
+}
+
+func (v *voice) syncPosLocked() {
+	v.storePos(v.heardAt())
+}
+
+func addTrailingLocked(v *voice) {
+	if v.closed || len(v.marks) == 0 || v.marks[len(v.marks)-1].out <= heard() {
+		return
+	}
+	if !slices.Contains(trailing, v) {
+		trailing = append(trailing, v)
+	}
+}
+
+func removeTrailingLocked(v *voice) {
+	if i := slices.Index(trailing, v); i >= 0 {
+		trailing = slices.Delete(trailing, i, i+1)
+	}
+}
+
+func syncTrailingLocked() {
+	h := heard()
+	n := 0
+	for _, v := range trailing {
+		if v.active || v.closed {
+			continue
+		}
+		v.syncPosLocked()
+		if len(v.marks) > 0 && v.marks[len(v.marks)-1].out > h {
+			trailing[n] = v
+			n++
+		}
+	}
+	clear(trailing[n:])
+	trailing = trailing[:n]
+}
+
+func syncAllPosLocked() {
+	for _, v := range voices {
+		v.syncPosLocked()
+	}
+	syncTrailingLocked()
 }
 
 // A mark is the voice at output frame out: at frame pos of its source,
@@ -204,9 +269,12 @@ func (v *voice) reset(f int64) {
 		v.st.reset(f, v.pitch)
 	}
 	// What it mixed before is not where it is any more, even while heard.
+	// Publish the reset source frame directly without reading the global
+	// output clock (newPlayer calls reset before holding mu).
 	v.marks = v.marks[:0]
 	v.lastL, v.lastR = 0, 0
 	v.seekRampLeft = 0
+	v.storePos(float64(f))
 }
 
 // ended reports whether the voice played to the end of its source.
@@ -300,7 +368,8 @@ func (v *voice) close() {
 		return
 	}
 	v.closed = true
-	v.playing = false
+	v.setPlayingLocked(false)
+	removeTrailingLocked(v)
 	v.src.close()
 }
 
@@ -440,7 +509,8 @@ func (v *voice) mix(out []float32, master float64, at, heard int64, rate int) bo
 			return false
 		}
 		if heard >= v.finishOut {
-			v.finishing, v.playing, v.atEnd = false, false, true
+			v.finishing, v.atEnd = false, true
+			v.setPlayingLocked(false)
 			return false
 		}
 		return true
@@ -454,30 +524,35 @@ func (v *voice) mix(out []float32, master float64, at, heard int64, rate int) bo
 	if desktopAudioFeatures && !ok && v.atEnd {
 		// Keep Playing true and postpone OnEnd until the queued tail is heard.
 		// User Pause/Stop/Close can still cancel this natural finish.
-		v.atEnd, v.playing, v.finishing = false, true, true
+		v.atEnd, v.finishing = false, true
+		v.setPlayingLocked(true)
 		v.finishOut = at + int64(n)
 		return true
 	}
+	// Publish the final playing state once after play() and natural-EOF handling
+	// settle, so lock-free Playing() never observes a transient false at EOF.
+	v.playingAtomic.Store(v.playing)
 	return ok
 }
+
+const (
+	modePass = iota
+	modeFull
+	modeInter
+)
 
 // play adds the voice's next frames to out and returns how many it moved
 // through its source for, and whether it is still active.
 func (v *voice) play(out []float32, master float64, rate int) (int, bool) {
 	v.retarget(v.gains(master), rate)
-	rampFrames := float32(max(rate/200, 1))
 	effSpeed := v.speed
 	if v.st != nil && v.st.on {
 		// Stretched to the speed already.
 		effSpeed = 1
 	}
-	step := v.rate / float64(rate) * effSpeed
+	ratio := v.rate / float64(rate)
+	step := ratio * effSpeed
 	scale := max(step, 1.0)
-	const (
-		modePass = iota
-		modeFull
-		modeInter
-	)
 	mode, reach := modeInter, 0
 	if effSpeed == 1 && !v.fullAligned && v.phase == math.Trunc(v.phase) {
 		// A speed change left us exactly on a source frame.
@@ -517,7 +592,25 @@ func (v *voice) play(out []float32, master float64, rate int) (int, bool) {
 	case modeInter:
 		v.ft, v.fullPhase, v.fullAligned = nil, 0, false
 		reach = min(int(math.Ceil(interReach*scale)), maxReach)
+		// Give each row at least two uses in a full buffer.
+		if p := rowPeriod(step, reach); p != 0 && len(out)/channels >= 2*p {
+			return v.playRows(out, reach, ratio, effSpeed, scale, p, rate)
+		}
 	}
+	return v.playFrames(out, mode, reach, ratio, effSpeed, scale, nil, rate)
+}
+
+// Keep the row cache off the stack of voices that don't use it.
+func (v *voice) playRows(out []float32, reach int, ratio, effSpeed, scale float64, p, rate int) (int, bool) {
+	rows := interRows{mask: p - 1}
+	return v.playFrames(out, modeInter, reach, ratio, effSpeed, scale, &rows, rate)
+}
+
+func (v *voice) playFrames(out []float32, mode, reach int, ratio, effSpeed, scale float64, rows *interRows, rate int) (int, bool) {
+	rampFrames := float32(max(rate/200, 1))
+	// Keep the product in the same function as the phase update so that
+	// arm64 can still fuse the multiply and add as in the original loop.
+	step := ratio * effSpeed
 	// Pass-through needs no filter taps. Keep two frames ahead for the
 	// stretcher's position tags and the same underrun boundary on streams.
 	ahead := int64(max(reach, 2))
@@ -584,10 +677,9 @@ func (v *voice) play(out []float32, master float64, rate int) (int, bool) {
 		}
 		if v.ended() {
 			v.lastL, v.lastR = lastL, lastR
-			v.atEnd = v.atEnd || v.playing
-			v.playing = false
 			if v.seekRampLeft > 0 {
-				// Finish the seek ramp to silence before removing the voice.
+				// Finish the seek ramp to silence before ending the voice so a
+				// multi-buffer ramp keeps Playing() true until tail drain starts.
 				j := i
 				for ; j < len(out) && v.seekRampLeft > 0; j += 2 {
 					remaining := float32(v.seekRampLeft)
@@ -600,8 +692,12 @@ func (v *voice) play(out []float32, master float64, rate int) (int, bool) {
 				if v.seekRampLeft > 0 {
 					return len(out) / 2, true
 				}
+				v.atEnd = v.atEnd || v.playing
+				v.playing = false
 				return j / 2, false
 			}
+			v.atEnd = v.atEnd || v.playing
+			v.playing = false
 			return i / 2, false
 		}
 		if v.rampLeft > 0 {
@@ -642,12 +738,20 @@ func (v *voice) play(out []float32, master float64, rate int) (int, bool) {
 					l, r = dotStereo(w, xl, xr)
 				}
 			}
-			v.fullPhase += ft.inStep
-			v.idx += int64(v.fullPhase / ft.phases)
-			v.fullPhase %= ft.phases
+			// Both terms are below phases, so there is at most one carry.
+			v.idx += int64(ft.whole)
+			v.fullPhase += ft.remainder
+			if v.fullPhase >= ft.phases {
+				v.fullPhase -= ft.phases
+				v.idx++
+			}
 			v.phase = float64(v.fullPhase) / float64(ft.phases)
 		case modeInter:
-			l, r = v.sampleInter(step, scale, reach)
+			if rows != nil {
+				l, r = v.sampleRow(rows, (i/2)&rows.mask, reach, scale)
+			} else {
+				l, r = v.sampleInter(step, scale, reach)
+			}
 			v.phase += step
 		}
 		left := l*v.gain[0] + r*v.gain[2]
@@ -691,29 +795,46 @@ func mixLocked(out []float32, rate int) bool {
 	}
 	music := out[silent*channels:]
 	n := 0
+	var ended []endListener
+	var retired []*voice
+	finishing := false
 	for _, v := range voices {
 		if v.closed || !v.mix(music, volume, at+int64(silent), h, rate) {
 			if v.atEnd {
 				v.atEnd = false
-				for _, l := range v.onEnd {
-					go l.fn()
-				}
+				ended = append(ended, v.onEnd...)
 			}
 			v.active = false
 			v.seekRampLeft = 0
+			retired = append(retired, v)
 			if v.orphan {
 				v.close()
 			}
 			continue
+		}
+		if v.finishing {
+			finishing = true
 		}
 		voices[n] = v
 		n++
 	}
 	clear(voices[n:])
 	voices = voices[:n]
+	hasFinishing.Store(finishing)
 	f := int64(len(out) / channels)
 	mixed += f
 	unheard = min(unheard+f, held)
+	for _, v := range voices {
+		v.syncPosLocked()
+	}
+	for _, v := range retired {
+		v.syncPosLocked()
+		addTrailingLocked(v)
+	}
+	syncTrailingLocked()
+	for _, l := range ended {
+		go l.fn()
+	}
 	for i, s := range out {
 		out[i] = min(max(s, -1), 1)
 	}

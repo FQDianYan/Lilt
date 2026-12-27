@@ -439,17 +439,17 @@ func Sized(pic string, n int) string {
 	if strings.Contains(s, "http://") {
 		s = strings.Replace(s, "http://", "https://", 1)
 	}
-	// Fast scan for (T00[12])R\d+x\d+M000 without regex overhead.
+	// Artist, album and song artwork use T001, T002 and T062 respectively.
 	var out strings.Builder
 	scan, copied := 0, 0
 	for {
-		idx := strings.Index(s[scan:], "T00")
+		idx := strings.Index(s[scan:], "T0")
 		if idx < 0 {
 			break
 		}
 		i := scan + idx
-		if i+5 >= len(s) || (s[i+3] != '1' && s[i+3] != '2') || s[i+4] != 'R' {
-			scan = i + 3
+		if i+5 >= len(s) || (s[i+2:i+4] != "01" && s[i+2:i+4] != "02" && s[i+2:i+4] != "62") || s[i+4] != 'R' {
+			scan = i + 2
 			continue
 		}
 		j := i + 5
@@ -627,6 +627,20 @@ func parseTrack(o object) Track {
 		o = nested
 	}
 	t := Track{ID: number(o, "id", "songid", "songId"), MID: text(o, "mid", "songmid", "songMid"), Name: text(o, "title", "name", "songname", "songName"), Duration: number(o, "interval") * 1000}
+	pay := obj(o["pay"])
+	payPlay := number(pay, "pay_play", "payplay") == 1
+	payDown := number(pay, "pay_down", "paydownload") == 1
+	timeFree := number(pay, "time_free", "timefree") == 1
+	action := obj(o["action"])
+	sw, hasSwitch := parseNumber(action["switch"])
+	const (
+		actionSwitchPlayMask = 1<<1 | 1<<2 | 1<<3 | 1<<17 // play_lq, play_hq, play_sq, play_5_1
+		actionSwitchTryMask  = 1 << 14                    // try
+	)
+	actionPlay := hasSwitch && sw > 0 && sw&actionSwitchPlayMask != 0
+	actionTry := hasSwitch && sw > 0 && sw&actionSwitchTryMask != 0
+	t.PaidPlay = payPlay && !timeFree && !actionPlay
+	t.Unavailable = hasSwitch && sw > 0 && pay != nil && !actionPlay && !actionTry && !payPlay && !payDown
 	if raw := o["volume"]; hasRaw(raw) {
 		var volume *Loudness
 		if json.Unmarshal(raw, &volume) == nil && volume != nil && volume.Peak >= 0 {
@@ -636,10 +650,18 @@ func parseTrack(o object) Track {
 	for _, a := range objects(o, "singer", "singers") {
 		t.Artists = append(t.Artists, parseArtist(a))
 	}
-	t.Album = parseAlbum(obj(o["album"]))
-	if t.Album.ID == 0 {
+	album := obj(o["album"])
+	t.Album = parseAlbum(album)
+	if t.Album.ID == 0 && t.Album.MID == "" {
 		t.Album = Album{ID: number(o, "albumid", "album_id"), MID: text(o, "albummid", "album_mid"), Name: text(o, "albumname", "album_name")}
 		t.Album.PicURL = albumCover(t.Album.MID)
+	}
+	// QQ stores the recording's own picture MID separately from its song MID.
+	var vs [2]string
+	if raw := o["vs"]; len(raw) > 0 && json.Unmarshal(raw, &vs) == nil && vs[1] != "" {
+		t.Album.PicURL = "https://y.gtimg.cn/music/photo_new/T062R500x500M000" + vs[1] + ".jpg?max_age=2592000"
+	} else if t.Album.PicURL == "" {
+		t.Album.PicURL = albumCover(text(album, "pmid"))
 	}
 	file := obj(o["file"])
 	t.MediaMID = text(file, "media_mid")

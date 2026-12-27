@@ -311,7 +311,7 @@ func (e *engine) setTight(c nodeID, cn *node, cm *layMeta, wIndep, hIndep bool) 
 		cn.tight = false
 		return
 	}
-	if x := e.ext[c]; x != nil && (x.widget != nil || x.snap != nil) {
+	if x := e.ext[c]; x != nil && (x.widget != nil || x.scroll.snap != nil) {
 		cn.tight = false
 		return
 	}
@@ -377,6 +377,9 @@ func (e *engine) contentHeightFast(id nodeID, m *layMeta, cw float32) (h float32
 	}
 	sx := m.flags&lmScrollX != 0
 	if sx {
+		if e.hasScrollBound(id, true) {
+			return 0, false, false
+		}
 		cw = inf
 	}
 	if m.flags&lmRow == 0 {
@@ -606,10 +609,9 @@ func (e *engine) contentHeightWithConst(id nodeID, s *cstyle, m *layMeta, cw flo
 	case n.kind == kindText:
 		e.textReady(id)
 		h := e.textHeight(id, max(cw, 1))
-		ts := e.textStyleOf(id)
-		return h, ts.noWrap || ts.single || ts.maxLines == 1
+		return h, e.textHeightConst(id, max(cw, 1))
 	case n.flags&flagVirtual != 0:
-		_, h := e.ext[id].virt.contentSize()
+		_, h := e.ext[id].scroll.virt.contentSize()
 		return h, false
 	}
 	if meas := e.measurer(id); meas != nil {
@@ -629,6 +631,27 @@ func (e *engine) contentHeightWithConst(id nodeID, s *cstyle, m *layMeta, cw flo
 	}
 	_, h, _, _ := e.flex(id, s, cw, inf, false, m.flags&lmScrollX != 0, false, 0, 0)
 	return h, false
+}
+
+// textHeightConst reports whether text id is as high at every width, laid
+// out at width. A line that MaxLines or SingleLine cuts is as high as what of
+// it shows: its height is the same wherever it is cut if nothing in it, as a
+// larger span or a word in another font, is taller than its own font's line.
+func (e *engine) textHeightConst(id nodeID, width float32) bool {
+	ts := e.textStyleOf(id)
+	if ts.noWrap {
+		return true
+	}
+	if !ts.single && ts.maxLines != 1 {
+		return false
+	}
+	l := e.tcache[id].l
+	if !e.tcache[id].fits(width) || l.Truncated {
+		p, _ := e.textParams(id, inf)
+		l = e.text.LayoutFrom(l, p)
+	}
+	_, _, lh := e.text.Metrics(ts.ts)
+	return len(l.Lines) == 0 || l.Height == lh
 }
 
 // flexFast handles common commit==true flex containers using precomputed
@@ -706,7 +729,7 @@ func (e *engine) finishFlowIndex(id nodeID, fi *flowIndex, spans []flowSpan, max
 	if trackFlow && len(spans) >= flowIndexMin {
 		if fi == nil {
 			fi = &flowIndex{}
-			e.x(id).flow = fi
+			e.x(id).moreOf().flow = fi
 		}
 		fi.spans = spans
 		fi.row = false
@@ -904,6 +927,13 @@ func (e *engine) streamColumn(id nodeID, m *layMeta, align style.Alignment, cw, 
 			if sm.flags&lmOutOfFlow == 0 && sm.flags&(lmHasOrder|lmHasCollapse|lmHasAutoMargin) != 0 {
 				return 0, 0, false, false
 			}
+			// A minimum or maximum height in percent is of the scrollport
+			// here, which flex resolves.
+			if sm.flags&(lmOutOfFlow|lmHasMinMaxH) == lmHasMinMaxH && m.flags&lmScrollY != 0 {
+				if cs := &e.styles.list[sn.rstyle&styleSlotMask]; hasPercent(cs.MinHeight) || hasPercent(cs.MaxHeight) {
+					return 0, 0, false, false
+				}
+			}
 		}
 		if hasGroups {
 			sc = e.nextKid(sc, id)
@@ -919,8 +949,8 @@ func (e *engine) streamColumn(id nodeID, m *layMeta, align style.Alignment, cw, 
 	var maxPad, crossMin, crossMax float32
 	trackFlow := zOk && !hasGroups
 	if trackFlow {
-		if x := e.ext[id]; x != nil && x.flow != nil {
-			fi = x.flow
+		if x := e.ext[id]; x != nil && x.more.flow != nil {
+			fi = x.more.flow
 			fi.valid = false
 			spans = fi.spans[:0]
 		}
@@ -1095,7 +1125,7 @@ func (e *engine) streamColumn(id nodeID, m *layMeta, align style.Alignment, cw, 
 			kn := &e.nodes[c]
 			if kn.flags&(flagExiting|flagPosed|flagMoving|flagEntering|flagCollapsing|flagOverflows) != 0 || kn.lifted || cm.extra&lmeStickyOrZ != 0 {
 				trackFlow = false
-			} else if tx := e.ext[c]; tx != nil && (tx.draw != nil || tx.drawOver != nil || tx.fx != nil || tx.rules != nil && tx.rules.debug) {
+			} else if tx := e.ext[c]; tx != nil && (tx.more.draw != nil || tx.more.drawOver != nil || tx.more.fx != nil || tx.more.rules != nil && tx.more.rules.debug) {
 				trackFlow = false
 			} else {
 				s0, e0 := py, py+h
@@ -1785,8 +1815,8 @@ func (e *engine) fastCol(id nodeID, m *layMeta, align, justify style.Alignment, 
 	var maxPad, crossMin, crossMax float32
 	trackFlow := n >= flowIndexMin && len(e.oofBuf) == oofStart && (!e.zUsed || !e.zOrdered(id))
 	if trackFlow {
-		if x := e.ext[id]; x != nil && x.flow != nil {
-			fi = x.flow
+		if x := e.ext[id]; x != nil && x.more.flow != nil {
+			fi = x.more.flow
 			fi.valid = false
 			spans = fi.spans[:0]
 		} else {
@@ -1869,7 +1899,7 @@ func (e *engine) fastCol(id nodeID, m *layMeta, align, justify style.Alignment, 
 		if trackFlow {
 			if kn.flags&(flagExiting|flagPosed|flagMoving|flagEntering|flagCollapsing|flagOverflows) != 0 || kn.lifted || cm.extra&lmeStickyOrZ != 0 {
 				trackFlow = false
-			} else if tx := e.ext[k.id]; tx != nil && (tx.draw != nil || tx.drawOver != nil || tx.fx != nil || tx.rules != nil && tx.rules.debug) {
+			} else if tx := e.ext[k.id]; tx != nil && (tx.more.draw != nil || tx.more.drawOver != nil || tx.more.fx != nil || tx.more.rules != nil && tx.more.rules.debug) {
 				trackFlow = false
 			} else {
 				s0, e0 := py, py+h

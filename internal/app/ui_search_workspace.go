@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"strings"
@@ -17,7 +18,32 @@ func (d *searchData) hasPinnedTrack() bool {
 	return d.pinned != nil && d.pinned.ID > 0
 }
 
-// Prefer the richer formal record when the chosen Smartbox song arrives.
+// resolvePinnedTrack loads full metadata for a sparse Smartbox candidate, which
+// formal search results may never repeat (for example a removed or alias release).
+func (a *app) resolvePinnedTrack(d *searchData, selected *qqmusic.Track) {
+	if d == nil || selected == nil || selected.ID <= 0 || selected.MediaMID != "" {
+		return
+	}
+	// Capture the lookup before starting the goroutine so tests and cleanup
+	// swaps cannot race with the request.
+	detail := searchTrackDetail
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		track, err := detail(ctx, selected.ID)
+		if err == nil && track.ID <= 0 {
+			track.ID = selected.ID
+		}
+		a.post(func() {
+			if err != nil || d.pinned != selected {
+				return
+			}
+			d.pinned = &track
+		})
+	}()
+}
+
+// Prefer the richer record when the chosen Smartbox song arrives, in either order.
 func (d *searchData) displaySongs() []qqmusic.Track {
 	if d.pinned == nil {
 		return d.res.Songs
@@ -27,7 +53,7 @@ func (d *searchData) displaySongs() []qqmusic.Track {
 		if (t.ID > 0 && song.ID == t.ID) || (t.MID != "" && song.MID == t.MID) {
 			songs := slices.Clone(d.res.Songs)
 			copy(songs[1:i+1], songs[:i])
-			songs[0] = song
+			songs[0] = richerTrack(song, t)
 			return songs
 		}
 	}
@@ -35,6 +61,18 @@ func (d *searchData) displaySongs() []qqmusic.Track {
 		return d.res.Songs
 	}
 	return append([]qqmusic.Track{t}, d.res.Songs...)
+}
+
+// richerTrack keeps a formal search record unless it arrived without the
+// playback metadata that a resolved pinned record already carries.
+func richerTrack(formal, pinned qqmusic.Track) qqmusic.Track {
+	if formal.MediaMID == "" && pinned.MediaMID != "" {
+		return pinned
+	}
+	if formal.Duration == 0 && pinned.Duration > 0 {
+		return pinned
+	}
+	return formal
 }
 
 func (a *app) searchTab(kind qqmusic.SearchType) {
@@ -106,6 +144,19 @@ func (a *app) searchDesktopHeader() {
 						b.Children(func() { ui.Text(tab.label).Style(s.FontSize(14), s.FontWeight(600)) })
 						b.OnClick(a.action(func() { a.searchTab(tab.kind) }))
 					}
+					if key.kind == qqmusic.SearchSongs || key.kind == searchMine {
+						ui.Spacer()
+						ui.DynamicOn(func() int {
+							a.viewRevision()
+							d := a.searches[a.route]
+							if d == nil {
+								return 0
+							}
+							return len(d.displaySongs())
+						}, func(count int) {
+							a.batchSelectButton(a.currentSelectableTracks()).Disabled(count == 0)
+						})
+					}
 				})
 			})
 		})
@@ -114,6 +165,10 @@ func (a *app) searchDesktopHeader() {
 }
 
 func (a *app) searchHistory() {
+	if a.mobile {
+		a.mobileSearchHistory()
+		return
+	}
 	p := a.pal
 	history := a.settings.SearchHistory
 	hot := a.hotSearches.items
@@ -165,11 +220,7 @@ func (a *app) searchHistory() {
 					})
 				}
 			})
-			bottom := float32(12)
-			if a.mobile {
-				bottom = a.mobileSearchHistoryBottom()
-			}
-			scroll := ui.ScrollView().Key(state).TrackScroll(state).ScrollbarStyle(bar).Style(s.Grow(1), s.MinHeight(0), s.Padding(0, bar.TrackWidth, bottom, 0))
+			scroll := ui.ScrollView().Key(state).TrackScroll(state).ScrollbarStyle(bar).Style(s.Grow(1), s.MinHeight(0), s.Padding(0, bar.TrackWidth, 12, 0))
 			allowHover := scrollHoverAllowed(scroll, state.Y)
 			glide := hoverGlide(scroll, quietHoverTint(p), 10, listHoverGlideDuration, 0, 0)
 			scroll.Children(func() {
@@ -185,9 +236,6 @@ func (a *app) searchHistory() {
 		})
 	}
 	padding := s.Padding(28, pagePad-12, playerBarHeight, pagePad-12)
-	if a.mobile {
-		padding = a.mobileSearchHistoryPadding()
-	}
 	ui.Row().Style(s.Grow(1), s.MinHeight(0), s.Align(s.Stretch), padding, s.Gap(30)).Children(func() {
 		if len(history) > 0 && (!tabs || !a.hotSearches.selected) {
 			panel(false)
@@ -413,11 +461,11 @@ func (a *app) entityStrip(e searchEntity) {
 
 func (a *app) playEntity(r route) {
 	if ar := a.artists[r.id]; r.page == pageArtist && ar != nil && ar.profile != nil && len(ar.profile.Songs) > 0 {
-		a.pl.PlayQueue(ar.profile.Songs, firstPlayable(ar.profile.Songs))
+		a.pl.PlayQueue(ar.profile.Songs, 0)
 		return
 	}
 	if al := a.albums[r.id]; r.page == pageAlbum && al != nil && al.album != nil && len(al.album.Songs) > 0 {
-		a.pl.PlayQueue(al.album.Songs, firstPlayable(al.album.Songs))
+		a.pl.PlayQueue(al.album.Songs, 0)
 		return
 	}
 	artist, album := artistDetail, albumDetail
@@ -439,7 +487,7 @@ func (a *app) playEntity(r route) {
 				a.toast = "暂无可播放的歌曲"
 				return
 			}
-			a.pl.PlayQueue(tracks, firstPlayable(tracks))
+			a.pl.PlayQueue(tracks, 0)
 		})
 	}()
 }
@@ -458,7 +506,7 @@ func (a *app) sourceLabel(tr *qqmusic.Track) {
 	if len(sources) > 1 {
 		label = fmt.Sprintf("%s 等 %d 个歌单", label, len(sources))
 	}
-	ui.ButtonBase().Label(label).Style(s.MaxWidth(180), s.Shrink(1), s.Padding(4, 9), s.Radius(12), s.Background(a.pal.hover)).OnClick(a.action(func() { a.open(route{page: pagePlaylist, id: first.id}) })).Children(func() {
+	ui.ButtonBase().Label(label).Style(s.MaxWidth(180), s.Shrink(1), s.Padding(4, 9), s.Radius(12), s.Background(a.pal.hover)).OnClick(a.action(func() { a.jumpToPlaylistTrack(first.id, tr.ID) })).Children(func() {
 		musicText(label).Style(s.SingleLine(true), s.FontSize(12), s.TextColor(a.pal.muted), s.Shrink(1))
 	})
 }

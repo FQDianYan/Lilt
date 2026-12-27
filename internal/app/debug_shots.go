@@ -45,10 +45,9 @@ func init() {
 				mygo.RunOnMain(func() {
 					a.win.SetAlwaysOnTop(true)
 					a.win.Show()
-					// NM_SMOKE=0 and NM_NOTCH=0 turn them off, to measure them.
-					a.settings.setProgressEffect(progressStandard)
-					if os.Getenv("NM_SMOKE") != "0" {
-						a.settings.setProgressEffect(progressSmoke)
+					a.settings.setProgressEffect(progressGlass)
+					if os.Getenv("NM_WAVE") == "1" {
+						a.settings.setProgressEffect(progressSquiggly)
 					}
 					a.settings.Notch = os.Getenv("NM_NOTCH") != "0"
 					a.notch.setEnabled(a.settings.Notch)
@@ -210,7 +209,7 @@ func init() {
 				pl := a.playlists[a.charts[1].ID]
 				a.volume = 0.15
 				a.pl.SetVolume(a.volume)
-				a.pl.PlayQueue(pl.Tracks, firstPlayable(pl.Tracks))
+				a.pl.PlayQueue(pl.Tracks, 0)
 			})
 			time.Sleep(5 * time.Second)
 			shot("4-playing", a.win)

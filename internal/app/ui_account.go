@@ -536,6 +536,12 @@ func (a *app) signedIn(prof *qqmusic.Profile) {
 	a.profile = prof
 	a.profileVerified = prof != nil
 	a.homeAccount = prof
+	if !samePreview {
+		a.resetPlayHistory()
+	}
+	if prof != nil {
+		a.notePlayHistory()
+	}
 	// Playback picks up where it was left, once the session that lets
 	// the listener play their songs is back.
 	a.restoreSession()
@@ -544,7 +550,9 @@ func (a *app) signedIn(prof *qqmusic.Profile) {
 	}
 	a.mine, a.saved, a.liked = nil, nil, nil
 	a.likeGen = nil
+	a.resetCommentsForAccountChange()
 	a.playlistFavs = nil
+	a.closePlaylistEditor()
 	a.likedAlbums = nil
 	a.likedScroll = likedScrollState{}
 	// What the listener may play, and follows, changed: load the pages
@@ -1702,8 +1710,8 @@ func (a *app) accountMenu(row ui.Element, open *ui.Signal[bool]) {
 		// PopoverBase retires the layer's children separately. Give the
 		// surface an exit so its contents leave together with its background.
 		ui.Column().Style(style.Width(style.Fill), style.Padding(5), style.Gap(1), style.Radius(12),
-			style.Background(pop.fill), style.BorderWidth(0.5), style.BorderColor(pop.edge),
-			style.Shadow(style.BoxShadow{Y: 8, Blur: 24, Spread: -4, Color: radixInk.Alpha(0.2)}),
+			style.Background(pop.fill), style.BorderWidth(pop.border), style.BorderColor(pop.edge),
+			style.Shadow(pop.shadow),
 			style.Exit(style.Y(4), style.Opacity(0)), motion).Children(func() {
 			first, last := a.accountMenuItems(open, pop.edge)
 			if row.FocusVisible() {
@@ -1787,24 +1795,27 @@ func (a *app) menuItem(icon *ui.SVG, label, shortcut string) ui.Element {
 // myPlaylists lists the listener's playlists under a header that opens
 // and closes them: those they made, if mine, with a button to make one
 // and a menu to rename them.
-func (a *app) myPlaylists(title string, lists []qqmusic.Playlist, mine bool, collapsed *bool, allowHover bool, glide *hoverGlideTarget) {
+func (a *app) myPlaylists(title string, lists []qqmusic.Playlist, mine bool, collapsed *bool, allowHover bool, glide *hoverGlideTarget, pick sidebarPickTarget) {
 	if len(lists) == 0 {
 		return
 	}
 	p := a.pal
-	expanded := ui.NewSignal(!*collapsed)
+	expanded := func() bool {
+		a.viewRevision()
+		return !*collapsed
+	}
 	ui.Row().Key(title).Style(style.Align(style.Center), style.Margin(18, 4, 6, 6)).Children(func() {
 		b := ui.ButtonBase().Key("toggle").Style(style.Grow(1), style.Height(26), style.Padding(0, 4, 0, 4), style.Gap(6), style.Radius(6), style.Align(style.Center), style.Justify(style.Start)).Role(ui.RoleDisclosure).Label(title)
 		b.OnClick(func() {
 			*collapsed = !*collapsed
-			expanded.Set(!*collapsed)
+			a.refreshView()
 		})
-		b.Expanded(expanded.Get)
+		b.Expanded(expanded)
 		b.Style(sidebarForeground(p, p.faint, allowHover))
 		b.Children(func() {
 			ui.Text(title).Style(style.FontSize(11.5), style.FontWeight(600), style.Grow(1))
 			ui.Icon(func() *ui.SVG {
-				if expanded.Get() {
+				if expanded() {
 					return iconDown
 				}
 				return iconForward
@@ -1819,11 +1830,14 @@ func (a *app) myPlaylists(title string, lists []qqmusic.Playlist, mine bool, col
 	ui.Show(expanded, func() {
 		for i := range lists {
 			pl := &lists[i]
-			root := a.root()
-			routeSelected := root.page == pagePlaylist && root.id == pl.ID
-			selected := func() bool { return routeSelected && !a.npOpenFlag() }
+			selected := func() bool {
+				a.viewRevision()
+				root := a.root()
+				return root.page == pagePlaylist && root.id == pl.ID && !a.npOpenFlag()
+			}
 			b := ui.ButtonBase().Key(pl.ID).Style(style.Height(34), style.Padding(0, 7, 0, 7), style.Gap(10), style.Radius(8), style.Align(style.Center), style.Justify(style.Start)).FocusRing(false).Label(pl.Name)
 			glide.bind(b, selected, func() bool { return allowHover })
+			pick.bind(b, selected)
 			a.styleSidebarItem(b, selected, allowHover)
 			b.Children(func() {
 				a.cover(pl.Cover(), 80, 22, 5)
@@ -1831,6 +1845,9 @@ func (a *app) myPlaylists(title string, lists []qqmusic.Playlist, mine bool, col
 			})
 			if mine && pl.SpecialType != 5 {
 				b.ContextMenu(func(m *ui.Menu) {
+					m.Item("编辑歌单…").OnClick(a.action(func() {
+						a.startEditPlaylist(pl)
+					}))
 					m.Item("重命名…").OnClick(a.action(func() {
 						a.startRename(pl)
 					}))

@@ -17,6 +17,7 @@ func (a *app) mobileBrowse(title string, body func()) {
 	if a.route.page == pageSquare {
 		state = a.squareScrollState()
 	}
+	a.setPageScroll(state)
 	ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
 		ui.ScrollView().Key(a.route.page).TrackScroll(state).Style(
 			s.Grow(1), s.MinHeight(0),
@@ -26,18 +27,26 @@ func (a *app) mobileBrowse(title string, body func()) {
 				if title == "" {
 					top += in.Top
 				} else {
-					top += in.Top + 52
+					top += in.Top + mobileBrowseBarHeight
 				}
 				return s.Padding(top, 19, a.mobileBottomInset()+in.Bottom, 19)
 			}),
 		).Children(body)
-		a.mobileStatusScrim(nil)
+		a.mobileStatusScrimWith(mobileStatusScrimOptions{
+			scroll: state,
+			barHeight: func() float32 {
+				if title == "" {
+					return 0
+				}
+				return mobileBrowseBarHeight
+			},
+		})
 		if title != "" {
 			ui.Column().PassThrough(true).Style(
 				s.Position(s.Absolute), s.Top(0), s.Left(0), s.Right(0),
 				s.Dynamic(func() s.Attr { return s.Padding(safe.Get().Top, 0, 0, 0) }),
 			).Children(func() {
-				ui.Row().PassThrough(true).Style(s.Height(52), s.Padding(0, 4), s.Align(s.Center)).Children(func() {
+				ui.Row().PassThrough(true).Style(s.Height(mobileBrowseBarHeight), s.Padding(0, 4), s.Align(s.Center)).Children(func() {
 					iconButton(iconBack, 20, a.pal.text, "返回").Style(s.Width(44), s.Height(44)).OnClick(a.action(a.back))
 					ui.Text(title).Style(s.Grow(1), s.Margin(0, 44, 0, 0), s.TextAlign(s.Center), s.FontSize(18), s.FontWeight(700))
 				})
@@ -52,6 +61,7 @@ func (a *app) mobileHome() {
 	safe := c.SafeArea()
 	now := c.Now()
 	state := a.pageState().scroll
+	a.setPageScroll(state)
 	refreshing := ui.NewSignal(a.mobileRefreshing)
 	ui.Watch(func() bool { a.viewRevision(); return a.mobileRefreshing }, func(on, _ bool) {
 		refreshing.Set(on)
@@ -147,10 +157,10 @@ func (a *app) mobileSongShelf(shelf *qqmusic.SongShelf) {
 			card := ui.ButtonBase().Key(tr.ID).Label(tr.Name).Style(
 				s.Width(132), s.NoShrink(true), s.Direction(s.Vertical), s.Align(s.Stretch), s.Gap(3),
 				s.SnapAlign(s.Start),
-			).Disabled(!tr.Playable()).OnClick(func() { a.playShelfSong(shelf, i) }).OnLongPress(func() {
+			).Disabled(!a.canPlay(tr)).OnClick(func() { a.playShelfSong(shelf, i) }).OnLongPress(func() {
 				a.mobileSongMenu(tr)
 			})
-			if !tr.Playable() {
+			if !a.canPlay(tr) {
 				card.Style(ui.LiveOpacity(0.42))
 			}
 			card.Children(func() {
@@ -358,7 +368,7 @@ func (a *app) mobileDailyCard(width float32) {
 				if ours, _ := a.dailyPlaying(); ours {
 					a.pl.TogglePlay()
 				} else {
-					a.pl.PlayQueue(songs, firstPlayable(songs))
+					a.pl.PlayQueue(songs, 0)
 				}
 			})
 		})
@@ -533,14 +543,13 @@ func (a *app) mobileChartCard(pl *qqmusic.Playlist) {
 		update = "每日更新"
 	}
 	dark := a.pal.dark
-	surface, hover, hairline := radixPaper, radixSage(false, 2), radixSage(false, 4)
+	hover := a.pal.hover
 	if dark {
-		surface, hover, hairline = radixSage(true, 2), radixSage(true, 3), radixPaper.Alpha(0.07)
+		hover = radixSage(true, 3)
 	}
 	ui.ButtonBase().Key(pl.ID).Label(pl.Name).Style(
 		s.Width(266), s.NoShrink(true), s.Direction(s.Vertical), s.Align(s.Stretch), s.Gap(10),
-		s.Padding(14, 15), s.Radius(18), s.Background(surface),
-		s.BorderWidth(1), s.BorderColor(hairline), s.SnapAlign(s.Start),
+		s.Padding(14, 15), mobileFloatingCardStyle(dark, 18), s.SnapAlign(s.Start),
 		s.Hover(s.Background(hover)),
 		s.Pressed(s.Scale(0.985)),
 		ui.Animate(&ui.Transition{Animation: ui.Snappy, Colors: true, Pose: true}),

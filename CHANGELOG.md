@@ -1,5 +1,41 @@
 # 更新日志
 
+## 0.8.2
+
+- 统一全端进度条与音量条视觉，支持标准与波浪样式并优化手机拖动
+- 补全付费音乐包及多种会员权益识别，无版权曲目自动置灰并跳过
+- 修复搜索建议封面、时长加载与播放问题，明确无法播放时的提示
+- 优化电脑高负载下的后台听歌稳定性与前台流畅度，兼顾离电续航
+- 打磨移动端底部菜单按压反馈等界面与交互细节
+
+> 感谢 [@kedior](https://github.com/kedior) 对本版本的贡献（PR #23）。
+
+### 下载指南
+
+| 处理器架构 | Windows | macOS | Linux | Android | iOS |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| amd64 | [安装包 .exe](https://github.com/Amamiya23/Lilt/releases/download/v0.8.2/lilt-setup-0.8.2-amd64.exe) | [安装包 .dmg](https://github.com/Amamiya23/Lilt/releases/download/v0.8.2/lilt-0.8.2-amd64.dmg) | [.deb](https://github.com/Amamiya23/Lilt/releases/download/v0.8.2/lilt_0.8.2_amd64.deb) · [.tar.gz](https://github.com/Amamiya23/Lilt/releases/download/v0.8.2/lilt-0.8.2-linux-amd64.tar.gz) | — | — |
+| arm64 | [安装包 .exe](https://github.com/Amamiya23/Lilt/releases/download/v0.8.2/lilt-setup-0.8.2-arm64.exe) | [安装包 .dmg](https://github.com/Amamiya23/Lilt/releases/download/v0.8.2/lilt-0.8.2-arm64.dmg) | [.deb](https://github.com/Amamiya23/Lilt/releases/download/v0.8.2/lilt_0.8.2_arm64.deb) · [.tar.gz](https://github.com/Amamiya23/Lilt/releases/download/v0.8.2/lilt-0.8.2-linux-arm64.tar.gz) | [安装包 .apk](https://github.com/Amamiya23/Lilt/releases/download/v0.8.2/lilt-0.8.2-android-arm64.apk) | [安装包 .ipa](https://github.com/Amamiya23/Lilt/releases/download/v0.8.2/lilt-0.8.2-ios-arm64.ipa) |
+
+> Linux：Ubuntu / Debian 等支持 deb 的发行版选 `.deb`，其他发行版选 `.tar.gz`；iOS `.ipa` 为未签名包，需通过自签工具或 TrollStore 安装。
+
+## 0.8.1
+
+- 新增全端歌曲多选批量操作与下载队列管理，支持暂停和恢复下载
+- 搜索建议支持匹配个人歌单歌曲并直达定位，移动端新增实时内联建议
+- 全端浅色模式焕新为纯白画布与悬浮卡片，并重组设置页分组
+- 非会员曲目自动灰显并播放跳过，精简移动端专辑曲目列表
+- 修复无专辑封面曲目缺图，优化 Windows 图标菜单与全端交互细节
+
+### 下载指南
+
+| 处理器架构 | Windows | macOS | Linux | Android | iOS |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| amd64 | [安装包 .exe](https://github.com/Amamiya23/Lilt/releases/download/v0.8.1/lilt-setup-0.8.1-amd64.exe) | [安装包 .dmg](https://github.com/Amamiya23/Lilt/releases/download/v0.8.1/lilt-0.8.1-amd64.dmg) | [.deb](https://github.com/Amamiya23/Lilt/releases/download/v0.8.1/lilt_0.8.1_amd64.deb) · [.tar.gz](https://github.com/Amamiya23/Lilt/releases/download/v0.8.1/lilt-0.8.1-linux-amd64.tar.gz) | — | — |
+| arm64 | [安装包 .exe](https://github.com/Amamiya23/Lilt/releases/download/v0.8.1/lilt-setup-0.8.1-arm64.exe) | [安装包 .dmg](https://github.com/Amamiya23/Lilt/releases/download/v0.8.1/lilt-0.8.1-arm64.dmg) | [.deb](https://github.com/Amamiya23/Lilt/releases/download/v0.8.1/lilt_0.8.1_arm64.deb) · [.tar.gz](https://github.com/Amamiya23/Lilt/releases/download/v0.8.1/lilt-0.8.1-linux-arm64.tar.gz) | [安装包 .apk](https://github.com/Amamiya23/Lilt/releases/download/v0.8.1/lilt-0.8.1-android-arm64.apk) | [安装包 .ipa](https://github.com/Amamiya23/Lilt/releases/download/v0.8.1/lilt-0.8.1-ios-arm64.ipa) |
+
+> Linux：Ubuntu / Debian 等支持 deb 的发行版选 `.deb`，其他发行版选 `.tar.gz`；iOS `.ipa` 为未签名包，需通过自签工具或 TrollStore 安装。
+
 ## 0.8.0
 
 - 全新推出 Android 与 iOS 移动端，支持系统媒体控制与在线更新

@@ -3,6 +3,7 @@ package ui
 import (
 	"fmt"
 	"math"
+	"runtime"
 	"strconv"
 	"sync/atomic"
 	"unsafe"
@@ -92,8 +93,8 @@ func (e *engine) setText(id nodeID, s string) {
 	if n.flags&flagRemoved != 0 || e.texts[id] == s && n.dirty&dirtyText == 0 && e.tcache[id].ok {
 		return
 	}
-	if x := e.ext[id]; x != nil && x.content != nil && e.texts[id] != s {
-		x.content.changeText(e, id, s)
+	if x := e.ext[id]; x != nil && x.more.content != nil && e.texts[id] != s {
+		x.more.content.changeText(e, id, s)
 	}
 	e.texts[id] = s
 	e.tcache[id].ok = false
@@ -143,6 +144,10 @@ type textStyle struct {
 	// breakAll breaks its lines between any graphemes (s.BreakAll), as
 	// the nearest element setting it says.
 	breakAll bool
+	// trim is the element's own s.TextBoxTrim, and edges the
+	// s.TextBoxEdge of the nearest element setting it.
+	trim  style.TextTrim
+	edges style.TextEdges
 }
 
 // lineDeco is how a text draws its underlines and strikethroughs, past
@@ -177,6 +182,7 @@ var textUnitsMask = [sa.MaskWords]uint64{
 		1<<(sa.UTextStroke-64) | 1<<(sa.UTextShadow-64) | 1<<(sa.UFontFeatures-64) | 1<<(sa.UTabSize-64) |
 		1<<(sa.UBalance-64) | 1<<(sa.UPretty-64) | 1<<(sa.UBreakAll-64) | 1<<(sa.UEllipsis-64) | 1<<(sa.USelectionColor-64) |
 		1<<(sa.UCaretColor-64) | 1<<(sa.UPlaceholderColor-64) | 1<<(sa.UCaretWidth-64),
+	2: 1<<(sa.UTextBoxTrim-128) | 1<<(sa.UTextBoxEdge-128),
 }
 
 var rareTextUnitsMask = [sa.MaskWords]uint64{
@@ -185,6 +191,7 @@ var rareTextUnitsMask = [sa.MaskWords]uint64{
 		1<<(sa.UTextStroke-64) | 1<<(sa.UTextShadow-64) | 1<<(sa.UFontFeatures-64) | 1<<(sa.UTabSize-64) |
 		1<<(sa.USelectionColor-64) | 1<<(sa.UCaretColor-64) | 1<<(sa.UPlaceholderColor-64) | 1<<(sa.UCaretWidth-64) |
 		1<<(sa.UBreakAll-64),
+	2: 1 << (sa.UTextBoxEdge - 128),
 }
 
 // textStyleOf returns the inherited text style of id.
@@ -196,12 +203,12 @@ func (e *engine) textStyleOf(id nodeID) textStyle {
 	// The nearest element whose style sets a property gives it, a zero
 	// an attribute gave too: s.Italic(false) inside italics is upright.
 	var italic, famSet, colorSet, alignSet, linesSet, wrapSet, lhSet, waveSet bool
-	var italicSet, underSet, strikeSet, lsSet, tabSet, breakSet bool
+	var italicSet, underSet, strikeSet, lsSet, tabSet, breakSet, edgeSet bool
 	var lang, features string
 	for p := id; p != 0; p = e.n(p).parent {
 		if lang == "" {
 			if x := e.ext[p]; x != nil {
-				lang = x.lang
+				lang = x.acc.lang
 			}
 		}
 		pn := e.n(p)
@@ -249,6 +256,7 @@ func (e *engine) textStyleOf(id nodeID) textStyle {
 				out.maxLines, linesSet = s.MaxLines, true
 			}
 			out.balance, out.pretty, out.ellipsis = s.Balance, s.Pretty, s.Ellipsis
+			out.trim = s.TextBoxTrim
 		}
 		if !underSet && s.has(sa.UUnderline) {
 			out.underline, underSet = s.Underline, true
@@ -274,7 +282,13 @@ func (e *engine) textStyleOf(id nodeID) textStyle {
 			if !breakSet && s.has(sa.UBreakAll) {
 				out.breakAll, breakSet = s.BreakAll, true
 			}
+			if !edgeSet && s.has(sa.UTextBoxEdge) {
+				out.edges, edgeSet = s.TextBoxEdge, true
+			}
 		}
+	}
+	if lang == "" && e.langs {
+		lang = e.openerLang(id)
 	}
 	if fam == "" || size == 0 {
 		t := e.themeOf(id)
@@ -413,8 +427,8 @@ func (e *engine) shape(id nodeID, width float32) *text.Layout {
 		if e.n(id).first != 0 {
 			// Its children, as objects in its lines.
 			e.inline.fit(id, width)
-		} else if x := e.ext[id]; x != nil && x.inline != nil {
-			x.inline = nil
+		} else if x := e.ext[id]; x != nil && x.more.inline != nil {
+			x.more.inline = nil
 			e.tcache[id].ok = false
 		}
 	}
@@ -444,7 +458,7 @@ func (e *engine) shape(id nodeID, width float32) *text.Layout {
 	}
 	canOwn := e.n(id).first == 0
 	if canOwn {
-		if x := e.ext[id]; x != nil && x.content != nil {
+		if x := e.ext[id]; x != nil && x.more.content != nil {
 			canOwn = false
 		}
 	}
@@ -455,9 +469,9 @@ func (e *engine) shape(id nodeID, width float32) *text.Layout {
 		return e.shapeOwned(tc, &p, width, tsGen, ts.color, plain)
 	}
 	var prev *text.Layout
-	if !tc.owned && sameKey {
-		// The same text in the same font: its shaping is kept, only its
-		// lines break again.
+	if !tc.owned && (sameKey || runtime.GOOS == "windows" && tc.l != nil && len(tc.l.Lines) >= 5 && p.Spans != "" && len(p.Text) > len(tc.l.Params.Text)) {
+		// Reuse a previous layout when wrapping changes or a long
+		// styled paragraph grows.
 		prev = tc.l
 	}
 	l := e.text.LayoutFrom(prev, p)
@@ -602,15 +616,18 @@ func (e *engine) textParams(id nodeID, width float32) (text.Params, textStyle) {
 		e.text.UsePretty()
 	}
 	p.BreakAll = e.breakAll(p.BreakAll)
+	if textBoxTrim(&p, ts.trim, ts.edges) && !e.trimUsed {
+		e.trimUsed = useTextBoxTrim(e.text)
+	}
 	if x := e.ext[id]; x != nil {
 		if s, ok := x.widget.(spanSource); ok {
 			p.Spans = s.spanParams()
 		}
-		if x.inline != nil {
-			p.Text, p.Spans = x.inline.text, x.inline.spans
+		if x.more.inline != nil {
+			p.Text, p.Spans = x.more.inline.text, x.more.inline.spans
 		}
-		p.TruncateMiddle, p.TruncateStart = x.textCut&cutMiddle != 0, x.textCut&cutStart != 0
-		p.KeepSpaces = x.textCut&keepSpaces != 0
+		p.TruncateMiddle, p.TruncateStart = x.more.textCut&cutMiddle != 0, x.more.textCut&cutStart != 0
+		p.KeepSpaces = x.more.textCut&keepSpaces != 0
 	}
 	if width < inf {
 		// No room is a width, the narrowest: a layout's 0 is none.
@@ -650,6 +667,54 @@ func (uses) BreakAll() {
 		use := (*text.System).UseBreakAll
 		useBreakAll.Store(&use)
 	}
+}
+
+// useTextBoxTrimIn is System.UseTextBoxTrim once an s.TextBoxTrim was
+// made trimming: an app that makes none links no trimming.
+var useTextBoxTrimIn atomic.Pointer[func(*text.System)]
+
+func (uses) TextBoxTrim() {
+	if useTextBoxTrimIn.Load() == nil {
+		use := (*text.System).UseTextBoxTrim
+		useTextBoxTrimIn.Store(&use)
+	}
+}
+
+// useTextBoxTrim turns trimming on in sys, reporting whether it could:
+// not before an s.TextBoxTrim was made.
+func useTextBoxTrim(sys *text.System) bool {
+	if use := useTextBoxTrimIn.Load(); use != nil {
+		(*use)(sys)
+		return true
+	}
+	return false
+}
+
+// textBoxTrim sets the trim of p as trim and edges say (s.TextBoxTrim,
+// s.TextBoxEdge), reporting whether it trims.
+func textBoxTrim(p *text.Params, trim style.TextTrim, edges style.TextEdges) bool {
+	p.TrimStart = trim == style.TrimStart || trim == style.TrimBoth
+	p.TrimEnd = trim == style.TrimEnd || trim == style.TrimBoth
+	if !p.TrimStart && !p.TrimEnd {
+		return false
+	}
+	p.Over, p.Under = textEdge(edges.Over), textEdge(edges.Under)
+	return true
+}
+
+// textEdge returns the text package's edge of e, EdgeText for none.
+func textEdge(e style.TextEdge) text.Edge {
+	switch e {
+	case style.EdgeCap:
+		return text.EdgeCap
+	case style.EdgeEx:
+		return text.EdgeEx
+	case style.EdgeAlphabetic:
+		return text.EdgeAlphabetic
+	case style.EdgeIdeographic:
+		return text.EdgeIdeographic
+	}
+	return text.EdgeText
 }
 
 // textAlign returns where a text aligned a lays out its lines, in an

@@ -26,7 +26,7 @@ func barFlashBlocked(xe *nodeExt) bool {
 	if xe == nil {
 		return true
 	}
-	b := xe.bars
+	b := xe.scroll.bars
 	return b != nil && (b.hide&barHideAll != 0 || b.hide&(barHideX|barHideY) == barHideX|barHideY || b.keep)
 }
 
@@ -168,7 +168,13 @@ func (e *engine) tickBarFlashes(now time.Time) {
 			continue
 		}
 		if now.Before(f.until) {
-			hasHolding = true
+			if e.clock().Before(f.until) {
+				hasHolding = true
+			} else {
+				// The hold timer is due or ran, but the frame's time lags
+				// the clock: frames go on until theirs comes to it.
+				e.barFading = true
+			}
 			kept = append(kept, f)
 			continue
 		}

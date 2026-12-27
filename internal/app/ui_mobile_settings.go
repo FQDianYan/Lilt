@@ -53,6 +53,18 @@ func mobileSettingRowText(p palette, key string, label func() string, trailing f
 	})
 }
 
+func mobileSettingRowDesc(p palette, label, desc string, trailing func()) {
+	ui.Row().Key(label).Style(s.MinHeight(64), s.Padding(10, 0), s.Align(s.Center), s.Gap(10)).Children(func() {
+		ui.Column().Style(s.Grow(1), s.Shrink(1), s.MinWidth(0), s.Gap(3)).Children(func() {
+			ui.Text(label).Style(s.FontSize(15), s.FontWeight(500), s.TextColor(p.text))
+			if desc != "" {
+				ui.Text(desc).Style(s.FontSize(12.5), s.TextColor(p.muted), s.LineHeight(1.35))
+			}
+		})
+		trailing()
+	})
+}
+
 func (a *app) mobileEnterSettings() {
 	a.ensureMembership()
 }
@@ -151,6 +163,7 @@ func (a *app) mobileSettings() {
 	p, cfg := a.pal, &a.settings
 	safe := ui.Current().SafeArea()
 	state := a.pageState().scroll
+	a.setPageScroll(state)
 	confirmClear := ui.NewSignal(false)
 	ui.DialogBase(confirmClear, func(backdrop, panel ui.Element) {
 		closeDialog := func() { confirmClear.Set(false) }
@@ -165,9 +178,15 @@ func (a *app) mobileSettings() {
 		})
 	})
 	group := func(title string, body func()) {
-		ui.Column().Key(title).Style(s.Gap(7)).Children(func() {
-			ui.Text(title).Style(s.Margin(0, 16), s.FontSize(14), s.FontWeight(600), s.TextColor(p.muted))
-			ui.Column().Style(s.Radius(22), s.Padding(0, mobileCardPadding), s.Background(mobileSettingsSurface(p)), s.BorderWidth(mobileCardBorder), s.BorderColor(p.hairline)).Dividers(s.Rule{Width: 1, Color: p.hairline}).Children(body)
+		cardStyle := s.Of(s.Radius(22), s.Padding(0, mobileCardPadding), s.Background(mobileSettingsSurface(p)), s.BorderWidth(mobileCardBorder), s.BorderColor(p.hairline))
+		titleColor := p.muted
+		if !p.dark {
+			cardStyle = s.Of(s.Padding(0, mobileCardPadding), mobileFloatingCardStyle(false, 20))
+			titleColor = p.faint
+		}
+		ui.Column().Key(title).Style(s.Gap(8)).Children(func() {
+			ui.Text(title).Style(s.Margin(0, 16), s.FontSize(13.5), s.FontWeight(600), s.TextColor(titleColor))
+			ui.Column().Style(cardStyle).Dividers(s.Rule{Width: 1, Color: p.hairline}).Children(body)
 		})
 	}
 	save := func() { cfg.save(); a.redraw() }
@@ -215,7 +234,7 @@ func (a *app) mobileSettings() {
 					})
 				})
 			})
-			group("常规", func() {
+			group("外观", func() {
 				modes := []string{"system", "light", "dark"}
 				at := 0
 				for i, id := range modes {
@@ -223,24 +242,8 @@ func (a *app) mobileSettings() {
 						at = i
 					}
 				}
-				a.mobileSelect("外观", []string{"跟随系统", "浅色", "深色"}, at, func(i int) { cfg.Appearance = modes[i]; a.changed() })
+				a.mobileSelect("主题模式", []string{"跟随系统", "浅色", "深色"}, at, func(i int) { cfg.Appearance = modes[i]; a.changed() })
 				choice("底部玻璃", cfg.mobileGlassStyle(), mobileGlassStyles, cfg.setMobileGlassStyle)
-			})
-			group("播放与音质", func() {
-				levels, selected := qualityOptions(cfg.Quality)
-				a.mobileSelect("播放音质", levels, selected, func(i int) { cfg.Quality = qualityLevels[i].level; save() })
-				levels, selected = qualityOptions(cfg.downloadQuality())
-				a.mobileSelect("下载音质", levels, selected, func(i int) { cfg.DownloadQuality = qualityLevels[i].level; save() })
-				choice("音量平衡", cfg.volumeBalance(), volumeBalances, func(id string) { cfg.setVolumeBalance(id); a.pl.RefreshGain() })
-				mobileSettingRow(p, "播放操作淡入淡出", func() {
-					fade := ui.NewSignal(cfg.PlaybackFade)
-					ui.SwitchBase(fade).Label("切换播放操作淡入淡出").Style(s.Width(48), s.Height(48), s.Align(s.Center), s.Justify(s.Center)).OnChange(func() { cfg.PlaybackFade = fade.Peek(); save() }).Children(func() {
-						ui.Row().Style(s.Width(48), s.Height(28), s.Padding(2), s.Radius(14), s.Background(radixSage(p.dark, 8)), s.When(fade, s.Background(radixGreen(p.dark, 9))), ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: 150 * time.Millisecond}, Colors: true})).Children(func() {
-							ui.Box().Style(s.Width(24), s.Height(24), s.Radius(12), s.Background(radixPaper), ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: 160 * time.Millisecond}, Pose: true}), s.When(fade, s.X(20)))
-						})
-					})
-				})
-				choice("进度条特效", cfg.progressEffect(), progressEffects, cfg.setProgressEffect)
 				mobileSettingRow(p, "播放页动态背景", func() {
 					flow := ui.NewSignal(cfg.backdropStyle() == backdropFlow)
 					ui.SwitchBase(flow).Label("切换播放页动态背景").Style(s.Width(48), s.Height(48), s.Align(s.Center), s.Justify(s.Center)).OnChange(func() {
@@ -256,8 +259,41 @@ func (a *app) mobileSettings() {
 						})
 					})
 				})
+				choice("进度条样式", cfg.progressEffect(), progressEffects, cfg.setProgressEffect)
 			})
-			group("缓存", func() {
+			group("播放与音质", func() {
+				levels, selected := qualityOptions(cfg.Quality)
+				a.mobileSelect("播放音质", levels, selected, func(i int) { cfg.Quality = qualityLevels[i].level; save() })
+				levels, selected = qualityOptions(cfg.downloadQuality())
+				a.mobileSelect("下载音质", levels, selected, func(i int) { cfg.DownloadQuality = qualityLevels[i].level; save() })
+				choice("音量平衡", cfg.volumeBalance(), volumeBalances, func(id string) { cfg.setVolumeBalance(id); a.pl.RefreshGain() })
+				mobileSettingRow(p, "播放操作淡入淡出", func() {
+					fade := ui.NewSignal(cfg.PlaybackFade)
+					ui.SwitchBase(fade).Label("切换播放操作淡入淡出").Style(s.Width(48), s.Height(48), s.Align(s.Center), s.Justify(s.Center)).OnChange(func() { cfg.PlaybackFade = fade.Peek(); save() }).Children(func() {
+						ui.Row().Style(s.Width(48), s.Height(28), s.Padding(2), s.Radius(14), s.Background(radixSage(p.dark, 8)), s.When(fade, s.Background(radixGreen(p.dark, 9))), ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: 150 * time.Millisecond}, Colors: true})).Children(func() {
+							ui.Box().Style(s.Width(24), s.Height(24), s.Radius(12), s.Background(radixPaper), ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: 160 * time.Millisecond}, Pose: true}), s.When(fade, s.X(20)))
+						})
+					})
+				})
+				mobileSettingRow(p, "同步播放记录到 QQ 音乐", func() {
+					report := ui.NewSignal(cfg.reportPlayHistory())
+					ui.SwitchBase(report).Label("切换同步播放记录到 QQ 音乐").Style(s.Width(48), s.Height(48), s.Align(s.Center), s.Justify(s.Center)).OnChange(func() {
+						v := report.Peek()
+						cfg.ReportPlayHistory = &v
+						if v {
+							a.notePlayHistory()
+						} else {
+							a.resetPlayHistory()
+						}
+						save()
+					}).Children(func() {
+						ui.Row().Style(s.Width(48), s.Height(28), s.Padding(2), s.Radius(14), s.Background(radixSage(p.dark, 8)), s.When(report, s.Background(radixGreen(p.dark, 9))), ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: 150 * time.Millisecond}, Colors: true})).Children(func() {
+							ui.Box().Style(s.Width(24), s.Height(24), s.Radius(12), s.Background(radixPaper), ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: 160 * time.Millisecond}, Pose: true}), s.When(report, s.X(20)))
+						})
+					})
+				})
+			})
+			group("存储与缓存", func() {
 				sizes := make([]string, len(cacheLimits))
 				selected := 2
 				for i, l := range cacheLimits {
@@ -276,7 +312,7 @@ func (a *app) mobileSettings() {
 					})
 				}
 			})
-			group("关于与更新", func() {
+			group("应用与更新", func() {
 				a.mobileSettingsUpdateRow(p)
 				mobileSettingRow(p, "自动检查更新", func() {
 					auto := ui.NewSignal(cfg.autoCheckUpdates())

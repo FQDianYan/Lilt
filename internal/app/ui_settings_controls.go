@@ -1,6 +1,7 @@
 package app
 
 import (
+	"runtime"
 	"time"
 
 	"github.com/egoist/mygo/style"
@@ -21,12 +22,13 @@ var (
 		Opacity:      true,
 	})
 
-	settingCardShadowLight    = []style.BoxShadow{{Y: 1, Blur: 2, Color: radixInk.Alpha(0.03)}}
+	// Compact contact shadow avoids wide 8-bit gray banding on pure white desktop monitors.
+	settingCardShadowLight    = []style.BoxShadow{{Y: 1, Blur: 3, Color: radixInk.Alpha(0.045)}}
 	settingControlShadowLight = []style.BoxShadow{{Y: 1, Blur: 2, Color: radixInk.Alpha(0.05)}}
 	settingControlShadowDark  = []style.BoxShadow{{Y: 1, Blur: 2, Color: radixInk.Alpha(0.24)}}
 	settingPopupShadowLight   = []style.BoxShadow{
-		{Y: 1, Blur: 3, Color: radixInk.Alpha(0.06)},
-		{Y: 8, Blur: 24, Color: radixInk.Alpha(0.10)},
+		{Y: 1, Blur: 2, Color: radixInk.Alpha(0.06)},
+		{Y: 6, Blur: 14, Spread: -2, Color: radixInk.Alpha(0.10)},
 	}
 	settingPopupShadowDark = []style.BoxShadow{
 		{Y: 2, Blur: 6, Color: radixInk.Alpha(0.32)},
@@ -43,8 +45,8 @@ func settingCardStyle(p palette) style.Attr {
 		)
 	}
 	return style.Of(
-		style.Radius(12), style.Background(p.bg),
-		style.BorderWidth(1), style.BorderColor(radixSage(false, 5)),
+		style.Radius(14), style.Background(radixPaper),
+		style.BorderWidth(1), style.BorderColor(radixInk.Alpha(0.085)),
 		style.Shadow(settingCardShadowLight),
 		style.Padding(0, 16),
 	)
@@ -54,7 +56,7 @@ func settingDividerColor(dark bool) style.Color {
 	if dark {
 		return radixSage(true, 3)
 	}
-	return radixSage(false, 4)
+	return radixInk.Alpha(0.06)
 }
 
 // Settings actions and select triggers share a crisp elevated surface so
@@ -73,10 +75,10 @@ func settingControlStyle(p palette) style.Attr {
 	return style.Of(
 		style.Height(32), style.Radius(8), style.Align(style.Center),
 		style.FontSize(13), style.TextColor(p.text), style.Background(radixPaper),
-		style.BorderWidth(1), style.BorderColor(radixSage(false, 6)),
+		style.BorderWidth(1), style.BorderColor(radixInk.Alpha(0.10)),
 		style.Shadow(settingControlShadowLight),
-		style.Hover(style.Background(radixSage(false, 2)), style.BorderColor(radixSage(false, 7))),
-		style.Pressed(style.Background(radixSage(false, 3)), style.BorderColor(radixSage(false, 7))),
+		style.Hover(style.Background(radixInk.Alpha(0.03)), style.BorderColor(radixInk.Alpha(0.16))),
+		style.Pressed(style.Background(radixInk.Alpha(0.06)), style.BorderColor(radixInk.Alpha(0.16))),
 	)
 }
 
@@ -169,11 +171,23 @@ func settingSelect(value *string, options []string) ui.Element {
 		)
 	})
 
-	popupBg, popupBorder, itemFocusBg, popupShadow := radixPaper, radixSage(false, 5), radixSage(false, 3), settingPopupShadowLight
+	popupBg, popupBorder, itemFocusBg, popupShadow := radixPaper, radixInk.Alpha(0.09), radixSage(false, 3), settingPopupShadowLight
 	if p.dark {
 		popupBg, popupBorder, itemFocusBg, popupShadow = radixSage(true, 3), radixSage(true, 6), radixSage(true, 5), settingPopupShadowDark
 	}
+	const gap = 4
 	sel.Popup(func(panel ui.Element) {
+		// EdgeMargin would also push the menu away from the trigger's right edge.
+		// Limit its height to the larger usable side and let SelectBase flip it.
+		if runtime.GOOS != "darwin" {
+			c := ui.Current()
+			panel.Style(style.MaxHeight(func() style.Length {
+				r := sel.Trigger.Bounds()
+				above := r.Y - topBarFor(c)
+				below := c.Size().Get().Height - r.Y - r.H
+				return style.Px(max(above, below) - 2*gap)
+			}))
+		}
 		panel.Style(
 			style.Width(settingSelectPopupWidth(options, sel.Trigger.Bounds().W)),
 			style.Origin(0.85, 0),
@@ -227,6 +241,6 @@ func settingSelect(value *string, options []string) ui.Element {
 				})
 			}
 		})
-	}, ui.Placement{Side: ui.SideBottom, Align: style.End, Offset: 4})
+	}, ui.Placement{Side: ui.SideBottom, Align: style.End, Offset: gap})
 	return sel.Trigger.OnChange(func() { *value = selected.Peek() })
 }

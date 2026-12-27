@@ -2,6 +2,7 @@ package app
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -37,13 +38,11 @@ type playlistFavorite struct {
 	pending  bool
 }
 
-// nameDialog asks for a playlist's name: a new one's, or one's new name.
+// nameDialog is the compact rename shortcut.
 type nameDialog struct {
 	open   bool
 	name   string
-	rename int64          // the playlist renamed, or 0 to make one
-	add    *qqmusic.Track // the song to add to the playlist made, if any
-	busy   bool           // NetEase is making the playlist
+	rename int64
 }
 
 // deleteDialog asks whether to delete an owned playlist or unfavorite a saved one.
@@ -294,15 +293,30 @@ func (a *app) playlistChanged(id int64) {
 	}
 }
 
-// newPlaylist asks for the name of a playlist to make, then adds tr to it
-// if set. Signed out, it asks the listener to sign in.
+// newPlaylist optionally carries a song into the new playlist.
 func (a *app) newPlaylist(tr *qqmusic.Track) {
+	if tr == nil {
+		a.newPlaylistWithTracks(nil)
+		return
+	}
+	a.newPlaylistWithTracks([]qqmusic.Track{*tr})
+}
+
+func (a *app) newPlaylistWithTracks(tracks []qqmusic.Track) {
 	if a.profile == nil {
 		a.showMain()
 		a.openLogin()
 		return
 	}
-	a.naming = nameDialog{open: true, add: tr}
+	online := make([]qqmusic.Track, 0, len(tracks))
+	for _, tr := range tracks {
+		if !isLocalTrack(tr) && tr.ID > 0 {
+			online = append(online, tr)
+		}
+	}
+	a.playlistEditor = playlistEditorState{
+		open: true, gen: a.playlistEditor.gen + 1, uid: a.profile.UserID, addTracks: online,
+	}
 }
 
 // startRename asks for a new name for the listener's playlist pl.
@@ -310,48 +324,56 @@ func (a *app) startRename(pl *qqmusic.Playlist) {
 	a.naming = nameDialog{open: true, name: pl.Name, rename: pl.ID}
 }
 
-// submitName makes the playlist named, or renames one: at once in the app,
-// as NetEase may refuse, when renaming.
+// submitName applies a rename optimistically and rolls it back on failure.
 func (a *app) submitName() {
 	d := &a.naming
 	name := strings.TrimSpace(d.name)
-	if name == "" || d.busy {
+	if name == "" {
 		return
 	}
-	if d.rename != 0 {
-		id := d.rename
-		d.open = false
-		pl := a.editable(id)
-		if pl == nil || pl.Name == name {
-			return
-		}
-		old := pl.Name
-		a.setPlaylistName(id, name)
-		go func() {
-			err := renamePlaylist(id, name)
-			a.post(func() {
-				if err != nil {
-					a.setPlaylistName(id, old)
-					a.toast = "重命名失败，请稍后再试"
-					return
-				}
-				a.saveUserPlaylistsCache()
-			})
-		}()
+	id := d.rename
+	d.open = false
+	pl := a.editable(id)
+	if pl == nil || pl.Name == name {
 		return
 	}
-	d.busy = true
-	add := d.add
+	old := pl.Name
+	a.setPlaylistName(id, name)
+	go func() {
+		err := renamePlaylist(id, name)
+		a.post(func() {
+			if err != nil {
+				a.setPlaylistName(id, old)
+				a.toast = "重命名失败，请稍后再试"
+				return
+			}
+			a.saveUserPlaylistsCache()
+		})
+	}()
+}
+
+// Create first so a failed metadata save can be retried against the same ID.
+func (a *app) createFromPlaylistEditor(name string) {
+	d := &a.playlistEditor
+	gen, uid := d.gen, d.uid
+	d.saving = true
+	d.savePhase = "正在创建…"
+	d.errorMsg = ""
+	d.confirmDiscard = false
 	go func() {
 		pl, err := createPlaylist(name)
 		a.post(func() {
-			a.naming.busy = false
-			if err != nil {
-				a.toast = "创建歌单失败，请稍后再试"
+			if !d.open || d.gen != gen || a.profile == nil || a.profile.UserID != uid {
 				return
 			}
-			a.naming.open = false
-			// Under the liked songs, as NetEase lists the newest.
+			d.saving = false
+			d.savePhase = ""
+			if err != nil {
+				d.errorMsg = err.Error()
+				return
+			}
+			d.playlistID = pl.ID
+			d.baseName = name
 			at := 0
 			if len(a.mine) > 0 && a.mine[0].SpecialType == 5 {
 				at = 1
@@ -363,9 +385,18 @@ func (a *app) submitName() {
 			a.savePlaylistCache(pl)
 			a.saveUserPlaylistsCache()
 			a.open(route{page: pagePlaylist, id: pl.ID})
-			if add != nil {
-				a.addTo(pl.ID, add)
+			tracks := d.addTracks
+			d.addTracks = nil
+			if len(tracks) == 1 {
+				a.addTo(pl.ID, &tracks[0])
+			} else if len(tracks) > 1 {
+				a.addTracksToPlaylist(pl.ID, tracks)
 			}
+			if a.playlistEditorMask() == 0 {
+				a.closePlaylistEditor()
+				return
+			}
+			a.submitPlaylistEditor()
 		})
 	}()
 }
@@ -465,10 +496,189 @@ func (a *app) addTo(pid int64, tr *qqmusic.Track) {
 	}()
 }
 
+func collectOnlineTrackIDs(tracks []qqmusic.Track) (ids []int64, skippedLocal int) {
+	seen := make(map[int64]bool, len(tracks))
+	ids = make([]int64, 0, len(tracks))
+	for _, tr := range tracks {
+		if isLocalTrack(tr) {
+			skippedLocal++
+			continue
+		}
+		if tr.ID <= 0 || seen[tr.ID] {
+			continue
+		}
+		seen[tr.ID] = true
+		ids = append(ids, tr.ID)
+	}
+	return ids, skippedLocal
+}
+
+// addTracksToPlaylist adds all unique online tracks to pid in one batched operation.
+func (a *app) addTracksToPlaylist(pid int64, tracks []qqmusic.Track) {
+	ids, skippedLocal := collectOnlineTrackIDs(tracks)
+	if len(ids) == 0 {
+		if skippedLocal > 0 {
+			a.toast = "本地歌曲无法添加到歌单"
+		}
+		return
+	}
+	go func() {
+		err := addToPlaylist(pid, ids...)
+		a.post(func() {
+			var batchErr *qqmusic.BatchError
+			switch {
+			case errors.Is(err, qqmusic.ErrInPlaylist):
+				a.toast = "歌曲已在歌单中"
+			case err != nil && errors.As(err, &batchErr) && (len(batchErr.Succeeded) > 0 || batchErr.Uncertain):
+				if okCount := len(batchErr.Succeeded); okCount > 0 {
+					a.toast = fmt.Sprintf("已添加 %d 首到歌单，%d 首失败", okCount, max(0, len(ids)-okCount))
+				} else {
+					a.toast = "部分歌曲可能已添加，请刷新后检查"
+				}
+				a.playlistChanged(pid)
+			case err != nil:
+				a.toast = "添加失败，请稍后再试"
+			default:
+				if skippedLocal > 0 {
+					a.toast = fmt.Sprintf("已添加 %d 首到歌单，跳过 %d 首本地歌曲", len(ids), skippedLocal)
+				} else {
+					a.toast = fmt.Sprintf("已添加 %d 首到歌单", len(ids))
+				}
+				a.playlistChanged(pid)
+			}
+		})
+	}()
+}
+
+func (a *app) beginPlaylistEdit(pid int64) int {
+	if a.plEditGen == nil {
+		a.plEditGen = map[int64]int{}
+	}
+	if a.plPendingEdits == nil {
+		a.plPendingEdits = map[int64]int{}
+	}
+	a.plEditGen[pid]++
+	a.plPendingEdits[pid]++
+	// Invalidate any earlier in-flight refreshPlaylist response so it cannot
+	// overwrite this newer optimistic mutation.
+	a.bumpPlaylistGen(pid)
+	return a.plEditGen[pid]
+}
+
+func (a *app) finishPlaylistEdit(pid int64, needsResync bool) {
+	if needsResync {
+		if a.plNeedsResync == nil {
+			a.plNeedsResync = map[int64]bool{}
+		}
+		a.plNeedsResync[pid] = true
+	}
+	if a.plPendingEdits != nil {
+		if a.plPendingEdits[pid] > 1 {
+			a.plPendingEdits[pid]--
+			return
+		}
+		delete(a.plPendingEdits, pid)
+	}
+	if !a.plNeedsResync[pid] {
+		return
+	}
+	if a.playlists[pid] != nil {
+		if a.plStale == nil {
+			a.plStale = map[int64]bool{}
+		}
+		a.plStale[pid] = true
+		if a.route.page == pagePlaylist && a.route.id == pid {
+			if a.refreshingPl[pid] {
+				// Keep plNeedsResync[pid] set so when the stale in-flight refresh
+				// finishes and is discarded by plGen, it immediately triggers a fresh one.
+				a.plNeedsResync[pid] = true
+			} else {
+				delete(a.plNeedsResync, pid)
+				a.refreshPlaylist(pid)
+			}
+		} else {
+			delete(a.plNeedsResync, pid)
+		}
+		if a.profile != nil {
+			a.loadMineWithRefresh(a.profile.UserID, true)
+		}
+	} else {
+		delete(a.plNeedsResync, pid)
+		a.playlistChanged(pid)
+	}
+}
+
+// removeTracksFromPlaylist takes all unique online tracks out of pid at once
+// in the app, then writes the change to QQ Music and rolls back on failure.
+func (a *app) removeTracksFromPlaylist(pid int64, tracks []qqmusic.Track) {
+	ids, _ := collectOnlineTrackIDs(tracks)
+	if len(ids) == 0 {
+		return
+	}
+	idSet := make(map[int64]bool, len(ids))
+	for _, id := range ids {
+		idSet[id] = true
+	}
+	editGen := a.beginPlaylistEdit(pid)
+
+	pl := a.playlists[pid]
+	var before []qqmusic.Track
+	if pl != nil {
+		// A new list: the player may be playing the old one.
+		before = pl.Tracks
+		pl.Tracks = slices.DeleteFunc(slices.Clone(before), func(t qqmusic.Track) bool { return idSet[t.ID] })
+	}
+	go func() {
+		err := removeFromPlaylist(pid, ids...)
+		a.post(func() {
+			concurrentEdit := a.plEditGen[pid] != editGen
+			if err != nil {
+				var batchErr *qqmusic.BatchError
+				if errors.As(err, &batchErr) && (len(batchErr.Succeeded) > 0 || batchErr.Uncertain) {
+					confirmed := make(map[int64]bool, len(batchErr.Succeeded))
+					for _, id := range batchErr.Succeeded {
+						confirmed[id] = true
+					}
+					if pl != nil && a.playlists[pid] == pl && !concurrentEdit {
+						if len(confirmed) > 0 {
+							pl.Tracks = slices.DeleteFunc(slices.Clone(before), func(t qqmusic.Track) bool { return confirmed[t.ID] })
+							a.savePlaylistCache(pl)
+						} else {
+							pl.Tracks = before
+						}
+					}
+					if okCount := len(confirmed); okCount > 0 {
+						a.toast = fmt.Sprintf("已移除 %d 首，%d 首失败", okCount, max(0, len(ids)-okCount))
+					} else {
+						a.toast = "部分歌曲可能已移除，请刷新后检查"
+					}
+					a.finishPlaylistEdit(pid, true)
+					return
+				}
+				if pl != nil && a.playlists[pid] == pl && !concurrentEdit {
+					pl.Tracks = before
+				}
+				a.toast = "移除失败，请稍后再试"
+				a.finishPlaylistEdit(pid, concurrentEdit)
+				return
+			}
+			if pl != nil && a.playlists[pid] == pl {
+				a.savePlaylistCache(pl)
+			}
+			a.toast = fmt.Sprintf("已从歌单移除 %d 首", len(ids))
+			if a.profile != nil {
+				a.loadMine(a.profile.UserID)
+			}
+			a.finishPlaylistEdit(pid, false)
+		})
+	}()
+}
+
 // removeFrom takes tr out of the listener's playlist pid, at once in the
 // app and then with NetEase, which may refuse: the song comes back then.
 func (a *app) removeFrom(pid int64, tr *qqmusic.Track) {
 	id := tr.ID
+	editGen := a.beginPlaylistEdit(pid)
 	pl := a.playlists[pid]
 	var before []qqmusic.Track
 	if pl != nil {
@@ -479,11 +689,13 @@ func (a *app) removeFrom(pid int64, tr *qqmusic.Track) {
 	go func() {
 		err := removeFromPlaylist(pid, id)
 		a.post(func() {
+			concurrentEdit := a.plEditGen[pid] != editGen
 			if err != nil {
-				if pl != nil && a.playlists[pid] == pl {
+				if pl != nil && a.playlists[pid] == pl && !concurrentEdit {
 					pl.Tracks = before
 				}
 				a.toast = "移除失败，请稍后再试"
+				a.finishPlaylistEdit(pid, concurrentEdit)
 				return
 			}
 			if pl != nil && a.playlists[pid] == pl {
@@ -494,6 +706,7 @@ func (a *app) removeFrom(pid int64, tr *qqmusic.Track) {
 			if a.profile != nil {
 				a.loadMine(a.profile.UserID)
 			}
+			a.finishPlaylistEdit(pid, false)
 		})
 	}()
 }
@@ -532,8 +745,6 @@ func (a *app) playlistItems(m *ui.Menu, tr *qqmusic.Track, pid int64) {
 	}
 }
 
-// playlistNameDialog asks for the name of a playlist to make, or a new
-// name for one.
 func (a *app) playlistNameDialog() {
 	d := &a.naming
 	open := a.viewToggle(&d.open)
@@ -541,24 +752,14 @@ func (a *app) playlistNameDialog() {
 		p := a.pal
 		backdrop.Style(s.Background(radixInk.Alpha(0.35)))
 		styleDialogPanel(panel.Key("playlist-name"), p, 16)
-		title, action := "新建歌单", "创建"
-		if d.rename != 0 {
-			title, action = "重命名歌单", "保存"
-		}
-		ui.Text(title).Style(s.FontSize(17), s.FontWeight(700))
+		ui.Text("重命名歌单").Style(s.FontSize(17), s.FontWeight(700))
 		draft := ui.NewSignal(d.name)
 		ui.TextInput(draft).Placeholder("歌单名称").OnChange(func() { d.name = draft.Peek() }).
 			OnSubmit(a.action(a.submitName)).Key("name").Label("歌单名称").Style(s.FontSize(14)).AutoFocus()
 		ui.Row().Style(s.Gap(10), s.Justify(s.End)).Children(func() {
 			pillButton(nil, "取消", p.hover.Over(p.bg), p.text).OnClick(func() { open.Set(false) })
-			ui.DynamicOn(func() bool { a.viewRevision(); return d.busy }, func(busy bool) {
-				label := action
-				if busy {
-					label = "正在创建…"
-				}
-				pillButton(nil, label, p.accent, p.onAccent).Style(s.Disabled(s.Opacity(0.5))).
-					Disabled(func() bool { return busy || strings.TrimSpace(draft.Get()) == "" }).OnClick(a.action(a.submitName))
-			})
+			pillButton(nil, "保存", p.accent, p.onAccent).Style(s.Disabled(s.Opacity(0.5))).
+				Disabled(func() bool { return strings.TrimSpace(draft.Get()) == "" }).OnClick(a.action(a.submitName))
 		})
 	})
 }

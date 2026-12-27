@@ -16,7 +16,9 @@ var playerSpring = ui.Animation{Spring: ui.SpringOptions{Duration: 380 * time.Mi
 const mobileBackdropFade = 600 * time.Millisecond
 
 const (
-	mobileLyricsTopPad = 56
+	mobileLyricsTopPad       = 56
+	mobileLyricLetterSpacing = -0.4
+	mobileInactiveLyricScale = 0.93
 )
 
 type lyricRowMetrics struct {
@@ -66,6 +68,7 @@ func mobileLyricLineOpacity(i, cur int) float32 {
 
 func (a *app) mobileLyricsAppearance(hasTranslation bool, lang, font string) linesStyle {
 	st := mobileLyricsStyle(hasTranslation)
+	st.translationWeight = 600
 	st.font = a.originalLyricsFont(lang, font)
 	st.translationFont = font
 	st.lang = lang
@@ -803,7 +806,11 @@ func (a *app) mobileTransport(m *mobileTrackMotion, mode *ui.Signal[int], spacin
 		bottom := max(lerp(28, 22, k)-safe.Get().Bottom, lerp(16, 8, k))
 		return s.Padding(0, 28, bottom, 28)
 	}), s.NoShrink(true)).Children(func() {
-		_, position := a.scrubberWithPosition(&a.npScrub, white.Alpha(.28), white, 38, s.Transparent)
+		bar, position := a.scrubberWithPosition(&a.npScrub, white.Alpha(.28), white, 38)
+		// Give the 38 DIP track a 56 DIP touch target without moving the clocks.
+		// Capture both axes so vertical drift cannot cancel a seek. Rigid zero
+		// bounds keep the track fixed while SliderBase reads only the finger's X.
+		bar.Style(s.HitSlopY(9)).Draggable(nil, ui.DraggableOptions{Bounds: &ui.Rect{}, Rigid: true})
 		ui.Row().Style(s.Justify(s.SpaceBetween), s.TextColor(white.Alpha(.8)), s.FontSize(12), s.FontFeatures("tnum")).Children(func() {
 			ui.Text(func() string { return clock(position()) })
 			ui.Text(func() string { a.viewRevision(); return "−" + clock(max(0, pl.Duration()-position())) })

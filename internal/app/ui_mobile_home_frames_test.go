@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/audio"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"lilt/internal/qqmusic"
@@ -64,7 +65,8 @@ func mobileBrowseFixture(page pageKind) *app {
 	}
 	a.daily = daily
 	a.songShelves = &songShelfData{shelves: []qqmusic.SongShelf{{Title: "值得红心的宝藏歌曲", Tracks: a.daily}}}
-	recTints := []s.Color{s.RGB(78, 150, 118), s.RGB(196, 116, 96), s.RGB(92, 122, 186), s.RGB(170, 104, 168), s.RGB(214, 160, 86), s.RGB(96, 158, 172)}
+	// Include covers that blend into the page in each appearance.
+	recTints := []s.Color{s.RGB(78, 150, 118), radixPaper, radixSage(true, 1), s.RGB(170, 104, 168), s.RGB(214, 160, 86), s.RGB(96, 158, 172)}
 	recPlays := []float64{9640000, 1410000, 320000, 128000000, 85000, 4200000}
 	for i, title := range []string{"春日来信", "深夜循环", "雨后散步", "日系摇滚", "晴空之下", "温柔晚风"} {
 		url := fmt.Sprintf("rec-%d", i)
@@ -156,5 +158,62 @@ func TestMobileDockPressFrames(t *testing.T) {
 				tt.Close()
 			}
 		}
+	}
+}
+
+// Render the mini-player circular wavy ring across progress extremes, play/pause
+// transition, and the liquid-glass baseline in both appearances.
+func TestMobileMiniWavyFrames(t *testing.T) {
+	if os.Getenv("NM_FRAMES") == "" {
+		t.Skip()
+	}
+	for _, dark := range []bool{false, true} {
+		appearance := "light"
+		if dark {
+			appearance = "dark"
+		}
+		a := mobileBrowseFixture(pageHome)
+		a.settings.MobileGlassStyle = mobileGlassLiquid
+		a.settings.setProgressEffect(progressSquiggly)
+		a.pl.Cue(a.daily)
+		out := audio.NewPlayer(&silence{})
+		defer out.Close()
+		a.pl.Attach(out)
+		tt := ui.NewTester(a.view, 390, 844)
+		tt.SetDark(dark)
+		tt.Advance(time.Second)
+		dur := a.pl.Duration()
+		for _, sample := range []struct {
+			name string
+			frac float64
+		}{
+			{"000", 0},
+			{"006", .06},
+			{"045", .45},
+			{"094", .94},
+			{"100", 1},
+		} {
+			out.Seek(time.Duration(float64(dur) * sample.frac))
+			a.refreshView()
+			tt.Advance(40 * time.Millisecond)
+			saveSettingsFrame(t, fmt.Sprintf("mobile-mini-wavy-%s-%s.png", sample.name, appearance), tt)
+		}
+		// Play -> Pause mid-transition and settled paused ring.
+		out.Seek(time.Duration(float64(dur) * .45))
+		a.refreshView()
+		tt.Advance(40 * time.Millisecond)
+		a.pl.TogglePlay()
+		a.refreshView()
+		tt.Advance(250 * time.Millisecond)
+		saveSettingsFrame(t, fmt.Sprintf("mobile-mini-wavy-midpause-%s.png", appearance), tt)
+		tt.Advance(time.Second)
+		saveSettingsFrame(t, fmt.Sprintf("mobile-mini-wavy-paused-%s.png", appearance), tt)
+		// Switch to liquid glass baseline at the same progress to check zero jump/regression.
+		a.pl.TogglePlay()
+		a.settings.setProgressEffect(progressGlass)
+		a.refreshView()
+		tt.Advance(time.Second)
+		saveSettingsFrame(t, fmt.Sprintf("mobile-mini-glass-045-%s.png", appearance), tt)
+		tt.Close()
 	}
 }

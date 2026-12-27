@@ -1,9 +1,12 @@
 package ui
 
 import (
+	"fmt"
 	"image"
+	"log"
 	"math"
 	"runtime"
+	"sync"
 
 	"github.com/egoist/mygo/internal/scene"
 	"github.com/egoist/mygo/internal/text"
@@ -13,8 +16,8 @@ import (
 // continuousCorners curves rounded corners as Apple does, on macOS.
 const continuousCorners = runtime.GOOS == "darwin"
 
-// atlasesMoved reports whether the glyph atlases every window shares made
-// room (System.MakeRoom) since the last frame painted: its glyphs refer
+// atlasesMoved reports whether the glyph atlases every window shares grew
+// or were repacked since the last frame painted: its glyphs refer
 // to where they were then, which may hold others now.
 func (e *engine) atlasesMoved() bool {
 	return e.textGen != [2]uint64{e.text.MaskAtlas.Generation(), e.text.ColorAtlas.Generation()}
@@ -44,6 +47,9 @@ func (e *engine) corner() float32 {
 // painted where it was, copies what it painted in the last scene; the
 // others paint anew. The renderers then draw only where the scenes differ.
 func (e *engine) paint() {
+	if e.gesture != nil {
+		e.gesture.beforePaint()
+	}
 	e.painting = true
 	defer e.markPainted()
 	cur, prev := e.cur, e.prev
@@ -74,6 +80,7 @@ func (e *engine) paint() {
 		if e.paths != nil {
 			e.paths.spill.beginPaint()
 		}
+		e.canvasRedo, e.canvasDraws = e.canvasDraws, e.canvasRedo[:0]
 		cur.Reset(pw, ph, scene.Color{})
 		// What it copies of the last scene, it notes for the renderers'
 		// Differs (scene.Scene.Kept), which then compare only what it
@@ -102,7 +109,7 @@ func (e *engine) paint() {
 			under = append(under, opaqueBox{r: Rect{0, 0, e.width, e.height}, opaque: true})
 		}
 		e.painter = Painter{e: e, s: cur, prev: prev, scale: s, opacity: 1, reuse: reuse,
-			clip: Rect{0, 0, e.width, e.height}, under: under, holes: e.holes[:0]}
+			clip: Rect{0, 0, e.width, e.height}, under: under, holes: e.holes[:0], sameHoles: true}
 		e.painter.node(e.root, 0, 0, [3]int32{}, [3]int32{}, true)
 		lift, _ := e.matches.(lifter)
 		if lift != nil {
@@ -135,6 +142,10 @@ func (e *engine) paint() {
 			// A text's handles, over all of it.
 			e.touch.paintTop(&e.painter)
 		}
+		if len(e.canvasRedo) > 0 {
+			// Painted again, the frame draws again the canvases it drew.
+			e.redrawCanvases()
+		}
 		if e.paths != nil && len(e.paths.spill.layers) > 0 {
 			// The layers of paths drawn on the CPU hold what they drew.
 			e.finishSpills()
@@ -142,11 +153,26 @@ func (e *engine) paint() {
 		if corner > 0 {
 			cur.Ops = append(cur.Ops, scene.Op{Kind: scene.OpPopClip})
 		}
+		// Kept for the next paint's.
+		e.opaqueUnder = e.painter.under[:0]
+		e.holes, e.lastHoles = e.lastHoles[:0], e.painter.holes
+		// A scene painted from the last one whose ops point past its
+		// lists, as glyph ops past its glyphs, would have the renderers
+		// read past them (index out of range in scene.Differ.opBounds, on
+		// Windows): it is painted again whole.
+		if reuse && try < 2 {
+			if bad := sceneMisfit(cur); bad != "" {
+				misfitOnce.Do(func() {
+					log.Printf("ui: a scene painted from the last one points past its lists (%s): painted whole", bad)
+				})
+				reuse = false
+				continue
+			}
+		}
 		if reuse {
 			// The ops it painted anew as they were count as kept too.
 			cur.KeepSame(prev)
 		}
-		e.opaqueUnder, e.holes = e.painter.under[:0], e.painter.holes[:0] // kept for the next paint's
 		if try == 2 || !e.text.Full() {
 			break
 		}
@@ -157,6 +183,10 @@ func (e *engine) paint() {
 		e.text.MakeRoom()
 		reuse = false
 	}
+	// What they drew keeps no canvas or closure alive.
+	clear(e.canvasDraws)
+	clear(e.canvasRedo)
+	e.canvasDraws, e.canvasRedo = e.canvasDraws[:0], e.canvasRedo[:0]
 	e.text.EndFrame()
 	e.textGen = [2]uint64{e.text.MaskAtlas.Generation(), e.text.ColorAtlas.Generation()}
 	e.textVer = [2]uint64{e.text.MaskAtlas.Version(), e.text.ColorAtlas.Version()}
@@ -167,6 +197,7 @@ func (e *engine) paint() {
 	// frame paints, which an idle window may not do for long. A layer of
 	// an element that left, as large as the window, goes with it.
 	prev.Reset(0, 0, scene.Color{})
+	e.painter = Painter{}
 }
 
 // Painter paints an element: what the engine paints of its style and
@@ -230,15 +261,17 @@ type Painter struct {
 	// a pane beside a sidebar over the window's material. under holds the
 	// boxes of the elements painting with a background around the one
 	// painting, and holes those painted for web views since the frame
-	// began, under which nothing is opaque. pin is the pose under which
+	// began, under which nothing is opaque; sameHoles tells that the last
+	// scene has the same ones first. pin is the pose under which
 	// glyphs keep subpixels: one that only moves what an element moving
 	// in a transition, or flying, by what is left to its resting pixels,
 	// which renderers make gray while it moves, so that they are the text
 	// at rest once there (Painter.lcd).
-	opaque bool
-	pin    scene.Affine
-	under  []opaqueBox
-	holes  []Rect
+	opaque    bool
+	pin       scene.Affine
+	under     []opaqueBox
+	holes     []Rect
+	sameHoles bool
 }
 
 // opaqueBox is the box of a background an element painted, and how many
@@ -344,6 +377,39 @@ func (e *engine) markPainted() {
 	}
 }
 
+// skipLayers remembers changes to cached pixels when this frame clears
+// the paint marks without drawing the element. A change to opacity or
+// position alone (dirtyRedraw) can still reuse the pixels.
+func (e *engine) skipLayers(id nodeID) {
+	if e.n(id).dirty&(dirtyPaint|dirtyPaint<<16) == 0 {
+		return
+	}
+	if x := e.ext[id]; x != nil {
+		if x.more.fading != nil {
+			x.more.fading.stale = true
+		}
+		if st, ok := x.more.fx.(*effectState); ok {
+			st.stale = true
+		}
+		if x.more.motion != nil {
+			if st, ok := x.more.motion.blur.(*effectState); ok {
+				st.stale = true
+			}
+		}
+	}
+	if e.touch != nil {
+		e.touch.invalidateStretch(id)
+	}
+}
+
+// A drag copy has separate layers, and beforePaint marks what it copied dirty
+// before the next paint.
+func (p *Painter) skipLayers(id nodeID) {
+	if !p.copying {
+		p.e.skipLayers(id)
+	}
+}
+
 // node paints id, whose flow parent's box is at (ox, oy). prevBase and
 // curBase are where the parent's ops, glyphs and stops start in the last
 // scene and this one; prevOK tells that the parent painted in the last
@@ -352,6 +418,7 @@ func (p *Painter) node(id nodeID, ox, oy float32, prevBase, curBase [3]int32, pr
 	e := p.e
 	n := e.n(id)
 	if n.flags&flagHidden != 0 {
+		p.skipLayers(id)
 		n.painted = false
 		n.dirty &^= dirtyPaint | dirtyRedraw | dirtyPaint<<16
 		return
@@ -370,6 +437,7 @@ func (p *Painter) node(id nodeID, ox, oy float32, prevBase, curBase [3]int32, pr
 		x+n.w <= p.clip.X || x >= p.clip.X+p.clip.W || y+n.h <= p.clip.Y || y >= p.clip.Y+p.clip.H ||
 		e.paintStyle(id).Invisible {
 		if p.inkOutOfView(id, x, y) {
+			p.skipLayers(id)
 			// Out of view, by what it paints: it paints when it comes into it.
 			n.painted = false
 			n.dirty &^= dirtyPaint | dirtyRedraw | dirtyPaint<<16
@@ -384,7 +452,8 @@ func (p *Painter) node(id nodeID, ox, oy float32, prevBase, curBase [3]int32, pr
 	start := [3]int32{int32(len(p.s.Ops)), int32(len(p.s.Glyphs)), int32(len(p.s.Stops))}
 	// Left out in part for being out of view, it copies what it painted
 	// only under the clip it painted under: one grown shows more of it.
-	clean := n.dirty&(dirtyPaint|dirtyRedraw|dirtyPaint<<16) == 0 && (n.whole || e.clips[id] == p.clip) && !n.fleeting
+	whole := n.paintFlags&paintWhole != 0
+	clean := n.dirty&(dirtyPaint|dirtyRedraw|dirtyPaint<<16) == 0 && (whole || e.clips[id] == p.clip) && n.paintFlags&paintFleeting == 0
 	// Whether what lies under it is opaque, which its glyphs' subpixels
 	// tell (Painter.opaque): a group's, its parent's; a plain leaf box
 	// paints no glyphs.
@@ -395,18 +464,23 @@ func (p *Painter) node(id nodeID, ox, oy float32, prevBase, curBase [3]int32, pr
 		lcd = p.lcdAt(Rect{x, y, n.w, n.h})
 	}
 	clean = clean && n.lcd == lcd
+	// What is inside it, perhaps out of its box, may lie over a web view
+	// where it does not: it asks anew once those under it change, or when
+	// it moves over any.
+	holes := uint8(min(len(p.holes), 255))
+	clean = clean && (n.first == 0 || p.sameHoles && holes < 255 && n.holes == holes)
 	if p.reuse && prevOK && n.painted && clean && n.px == x && n.py == y {
 		p.copy(n, prevBase)
 		p.s.Keep(start[0], prevBase[0]+n.opA, n.opN)
 		p.copiedHoles(start[0])
 		n.opA, n.glA, n.stA = start[0]-curBase[0], start[1]-curBase[1], start[2]-curBase[2]
-		if !n.whole {
+		if !whole {
 			p.culls++
 		}
 		e.stats.Reused++
 		return
 	}
-	if p.reuse && prevOK && n.painted && clean && n.whole && p.copyMoved(n, prevBase, x-n.px, y-n.py) {
+	if p.reuse && prevOK && n.painted && clean && whole && (n.first == 0 || len(p.holes) == 0) && p.copyMoved(n, prevBase, x-n.px, y-n.py) {
 		// Moved by whole device pixels, as the rows of a list or the
 		// lines of an editor scrolling: what it painted, translated.
 		n.opA, n.glA, n.stA = start[0]-curBase[0], start[1]-curBase[1], start[2]-curBase[2]
@@ -422,12 +496,16 @@ func (p *Painter) node(id nodeID, ox, oy float32, prevBase, curBase [3]int32, pr
 	// Where id's children painted in the last scene start.
 	childPrev := [3]int32{prevBase[0] + n.opA, prevBase[1] + n.glA, prevBase[2] + n.stA}
 	// Moved, a posed element poses them around elsewhere: they paint anew,
-	// those still where they were too.
-	childPrevOK := prevOK && n.painted && (n.flags&flagPosed == 0 || n.px == x && n.py == y)
+	// those still where they were too. Children can only copy from prev
+	// when id painted them directly into prev (paintKids), not when id
+	// skipped them or painted them into a layer.
+	childPrevOK := prevOK && n.painted && n.paintFlags&paintKids != 0 && (n.flags&flagPosed == 0 || n.px == x && n.py == y)
 	e.stats.Painted++
+	kids := false
 	if n.kind == kindGroup {
-		if xe := e.ext[id]; xe != nil && xe.flow != nil && xe.flow.valid && !p.copying && !noInkCull && finiteRect(p.clip) {
-			fi := xe.flow
+		kids = true
+		if xe := e.ext[id]; xe != nil && xe.more.flow != nil && xe.more.flow.valid && !p.copying && !noInkCull && finiteRect(p.clip) {
+			fi := xe.more.flow
 			visA, visB := p.flowVisible(fi, ox, oy)
 			for i := visA; i < visB; i++ {
 				p.node(fi.spans[i].id, ox, oy, childPrev, start, childPrevOK)
@@ -438,20 +516,29 @@ func (p *Painter) node(id nodeID, ox, oy float32, prevBase, curBase [3]int32, pr
 			}
 		}
 	} else {
-		p.self(id, x, y, childPrev, start, childPrevOK)
+		kids = p.self(id, x, y, childPrev, start, childPrevOK)
 	}
 	n = e.n(id)
 	n.opA, n.glA, n.stA = start[0]-curBase[0], start[1]-curBase[1], start[2]-curBase[2]
 	n.opN, n.glN, n.stN = int32(len(p.s.Ops))-start[0], int32(len(p.s.Glyphs))-start[1], int32(len(p.s.Stops))-start[2]
-	n.px, n.py, n.painted, n.lcd = x, y, true, lcd
+	n.px, n.py, n.painted, n.lcd, n.holes = x, y, true, lcd, holes
 	// Whole: nothing of it was left out for being out of view, so that
 	// what it painted can be replayed elsewhere.
-	n.whole = p.culls == culls
+	var pf uint8
+	if p.culls == culls {
+		pf |= paintWhole
+	}
 	// What used masks of the frame alone, or drew into a layer of paths
 	// drawn on the CPU, which a later paint reuses (pathSpill), paints
 	// anew.
-	n.fleeting = e.text.TransientUses() != fleeting || e.spilled() != spilled
-	if !n.whole {
+	if e.text.TransientUses() != fleeting || e.spilled() != spilled {
+		pf |= paintFleeting
+	}
+	if kids {
+		pf |= paintKids
+	}
+	n.paintFlags = pf
+	if pf&paintWhole == 0 {
 		if e.clips == nil {
 			e.clips = map[nodeID]Rect{}
 		}
@@ -459,7 +546,7 @@ func (p *Painter) node(id nodeID, ox, oy float32, prevBase, curBase [3]int32, pr
 	} else if e.clips != nil {
 		delete(e.clips, id)
 	}
-	n.dirty &^= dirtyPaint | dirtyRedraw | dirtyPaint<<16
+	e.unmarkPaint(id)
 }
 
 // flowVisible finds the visible range of spans in fi at (ox, oy), clears
@@ -600,9 +687,16 @@ func (p *Painter) copiedHoles(from int32) {
 	}
 	for _, op := range p.s.Ops[from:] {
 		if op.Kind == scene.OpHole {
-			p.holes = append(p.holes, holeRect(op, p.scale))
+			p.addHole(op)
 		}
 	}
+}
+
+// addHole notes the hole op of a web view, over which nothing is opaque.
+func (p *Painter) addHole(op scene.Op) {
+	r, i := holeRect(op, p.scale), len(p.holes)
+	p.sameHoles = p.sameHoles && i < len(p.e.lastHoles) && p.e.lastHoles[i] == r
+	p.holes = append(p.holes, r)
 }
 
 // holeRect returns the box of the hole op, in window DIPs.
@@ -614,36 +708,39 @@ func holeRect(op scene.Op, scale float32) Rect {
 	return Rect{b.X / scale, b.Y / scale, b.W / scale, b.H / scale}
 }
 
-// self paints a box or a text at (x, y), then its children.
-func (p *Painter) self(id nodeID, x, y float32, childPrev, start [3]int32, prevOK bool) {
+// self paints a box or a text at (x, y), then its children, and reports
+// whether it painted its children directly into p.s.
+func (p *Painter) self(id nodeID, x, y float32, childPrev, start [3]int32, prevOK bool) bool {
 	e := p.e
 	saved, savedXF, savedClip, savedID, savedTheme := p.opacity, p.xf, p.clip, p.id, e.theme
 	savedOpaque, savedPin, under := p.opaque, p.pin, len(p.under)
 	pushed := 0
-	p.paintSelf(id, x, y, childPrev, start, prevOK, &pushed)
+	kids := p.paintSelf(id, x, y, childPrev, start, prevOK, &pushed)
 	for ; pushed > 0; pushed-- {
 		p.popClip()
 	}
 	p.opacity, p.xf, p.clip, p.id, e.theme = saved, savedXF, savedClip, savedID, savedTheme
 	p.opaque, p.pin, p.under = savedOpaque, savedPin, p.under[:under]
+	return kids
 }
 
 // paintSelf paints for self, counting in pushed the clips it pushes,
-// which self pops.
-func (p *Painter) paintSelf(id nodeID, x, y float32, childPrev, start [3]int32, prevOK bool, pushed *int) {
+// which self pops, and reports whether its children painted into p.s.
+func (p *Painter) paintSelf(id nodeID, x, y float32, childPrev, start [3]int32, prevOK bool, pushed *int) (kids bool) {
 	e := p.e
 	n := e.n(id)
 	st := e.paintStyle(id)
 	if st.Invisible {
+		p.skipLayers(id)
 		// It keeps its room, and paints nothing.
-		return
+		return false
 	}
 	box := Rect{x, y, n.w, n.h}
 	p.id = id
 	xe := e.ext[id]
-	if xe != nil && xe.theme != nil {
+	if xe != nil && xe.more.theme != nil {
 		// A Themed's: it and what is inside it paint in its theme.
-		e.theme = e.drawnScoped(xe.theme)
+		e.theme = e.drawnScoped(xe.more.theme)
 	}
 	// In a layer of its own (an Effect, Cache or Blur: effect.go), the
 	// element renders unposed, unclipped and opaque: the layer takes its
@@ -656,13 +753,18 @@ func (p *Painter) paintSelf(id nodeID, x, y float32, childPrev, start [3]int32, 
 			p.opacity *= o
 		}
 		if p.opacity <= 0 {
+			p.skipLayers(id)
 			if f, ok := e.web.(fader); ok {
 				// The web views inside it show none of their pages.
 				f.fadedOut(id)
 			}
-			return
+			return false
 		}
 		if m, ok := e.matrixOf(id, box); ok {
+			if _, _, ok := m.Translation(); ok {
+				// Renderers draw what only moves as they draw what doesn't.
+				scene.FoldTranslations()
+			}
 			outer := p.xf
 			p.xf = p.xf.Mul(m.Pixels(p.scale))
 			p.clip = posedClip(p.clip, m)
@@ -678,16 +780,18 @@ func (p *Painter) paintSelf(id nodeID, x, y float32, childPrev, start [3]int32, 
 			// Its back turned, nothing; collapsing, the part of it that
 			// takes room.
 			if cr.Empty() {
-				return
+				p.skipLayers(id)
+				return false
 			}
 			p.pushClip(cr, 0)
 			p.clip = p.clip.Intersect(cr)
 			*pushed++
 		}
-		if st.ClipInset.IsSet() || xe != nil && xe.mask != nil {
+		if st.ClipInset.IsSet() || xe != nil && xe.more.mask != nil {
 			*pushed++
 			if !p.clipSelf(id, box, st, xe) {
-				return // nothing of it shows
+				p.skipLayers(id)
+				return false // nothing of it shows
 			}
 		}
 		// What is disabled dims flat, each thing it paints at half its
@@ -698,7 +802,7 @@ func (p *Painter) paintSelf(id nodeID, x, y float32, childPrev, start [3]int32, 
 			fade *= 2
 		}
 		group := fade < 1 && n.first != 0
-		if xe != nil && xe.fading != nil && (!group || st.Blur > 0 || xe.fx != nil) {
+		if xe != nil && xe.more.fading != nil && (!group || st.Blur > 0 || xe.more.fx != nil) {
 			// Opaque now, or in a layer of another kind, which fades it
 			// as one too.
 			p.dropGroup(id, xe)
@@ -706,26 +810,35 @@ func (p *Painter) paintSelf(id nodeID, x, y float32, childPrev, start [3]int32, 
 		// Blurred (s.Blur), it renders into a layer, which takes its
 		// pose, clip and opacity, as an Effect's does. Blurred no more,
 		// the layer goes, and what painted into it paints anew.
-		if (st.Blur > 0 || xe != nil && xe.motion != nil && xe.motion.blur != nil) && p.paintBlur(id, x, y) {
-			return
+		if (st.Blur > 0 || xe != nil && xe.more.motion != nil && xe.more.motion.blur != nil) && p.paintBlur(id, x, y) {
+			// The blur can cover an independently cached effect.
+			if xe != nil && xe.more.fx != nil && !p.copying && e.n(id).dirty&(dirtyPaint|dirtyPaint<<16) != 0 {
+				xe.more.fx.(*effectState).stale = true
+			}
+			return false
 		}
-		if xe != nil && xe.fx != nil && paintEffect(p, id, xe.fx, x, y) {
-			return
+		if xe != nil && xe.more.fx != nil && paintEffect(p, id, xe.more.fx, x, y) {
+			return false
 		}
 		if group {
 			// Faded with what is inside it, it paints as a group
 			// (group.go): through its layer, or flat, then checked.
 			if p.paintGroup(id, x, y) {
-				return
+				return false
 			}
-			if xe = e.ext[id]; xe.fading != nil {
-				defer p.checkGroup(id, x, y, p.groupMark())
+			if xe = e.ext[id]; xe.more.fading != nil {
+				mark := p.groupMark()
+				defer func() {
+					if p.checkGroup(id, x, y, mark) {
+						kids = false
+					}
+				}()
 			}
 		}
 	}
 	// Only elements with children, text, or custom drawing read p.under / p.opaque.
-	if n.first != 0 || n.kind == kindText || xe != nil && (xe.draw != nil || xe.drawOver != nil) {
-		if bg := e.theme.shown(st.Background); bg.A > 0 && st.Gradient == nil && (xe == nil || xe.material == nil) {
+	if n.first != 0 || n.kind == kindText || xe != nil && (xe.more.draw != nil || xe.more.drawOver != nil) {
+		if bg := e.theme.shown(st.Background); bg.A > 0 && st.Gradient == nil && (xe == nil || xe.more.material == nil) {
 			// Painted whole, its background covers what lies under it.
 			p.under = append(p.under, opaqueBox{box, len(p.holes), bg.A == 255 && p.opacity >= 1})
 		}
@@ -761,10 +874,10 @@ func (p *Painter) paintSelf(id nodeID, x, y float32, childPrev, start [3]int32, 
 			}
 		}
 	}
-	if xe != nil && xe.draw != nil {
+	if xe != nil && xe.more.draw != nil {
 		p.at = id
 		from, spilled := len(p.s.Ops), e.spilled()
-		xe.draw(p, box)
+		xe.more.draw(p, box)
 		p.drawnInk(id, box, from, spilled, true)
 	}
 	if n.kind == kindText {
@@ -772,17 +885,17 @@ func (p *Painter) paintSelf(id nodeID, x, y float32, childPrev, start [3]int32, 
 		p.text(id, box.X+l, box.Y+t)
 	}
 	if n.first == 0 {
-		if xe != nil && xe.drawOver != nil {
+		if xe != nil && xe.more.drawOver != nil {
 			p.at = id
 			from, spilled := len(p.s.Ops), e.spilled()
-			xe.drawOver(p, box)
-			p.drawnInk(id, box, from, spilled, xe.draw == nil)
+			xe.more.drawOver(p, box)
+			p.drawnInk(id, box, from, spilled, xe.more.draw == nil)
 		}
-		if xe != nil && xe.rules != nil && xe.rules.debug {
+		if xe != nil && xe.more.rules != nil && xe.more.rules.debug {
 			e.rules.debug(p, id, x, y)
 		}
 		p.focusRing(id, box, st)
-		return
+		return false
 	}
 	ox, oy := x, y
 	var inner Rect
@@ -813,7 +926,7 @@ func (p *Painter) paintSelf(id nodeID, x, y float32, childPrev, start [3]int32, 
 	if clips {
 		p.clip = p.clip.Intersect(st.clipTo(box))
 		if xe := e.ext[id]; xe != nil {
-			sx, sy = xe.scrollX+xe.overX, xe.scrollY+xe.overY
+			sx, sy = xe.scroll.scrollX+xe.scroll.overX, xe.scroll.scrollY+xe.scroll.overY
 			if !p.xf.Set && p.scale > 0 {
 				sx = round(sx*p.scale) / p.scale
 				sy = round(sy*p.scale) / p.scale
@@ -835,9 +948,11 @@ func (p *Painter) paintSelf(id nodeID, x, y float32, childPrev, start [3]int32, 
 			p.xf = p.xf.Mul(stretchM.Pixels(p.scale))
 			p.stretch = max(p.stretch, 1) * max(stretchM.A, stretchM.D)
 			xe = p.paintKids(id, st, clips, ox, oy, box, childPrev, start, prevOK)
+			kids = true
 		}
 	} else {
 		xe = p.paintKids(id, st, clips, ox, oy, box, childPrev, start, prevOK)
+		kids = true
 	}
 	p.clip, p.xf, p.stretch = outer, outerXF, outerStretch
 	if clips {
@@ -858,16 +973,17 @@ func (p *Painter) paintSelf(id nodeID, x, y float32, childPrev, start [3]int32, 
 			p.fillStyled(box, p.pixelRadii(radii), style.Transparent, st, bc)
 		}
 	}
-	if xe != nil && xe.drawOver != nil {
+	if xe != nil && xe.more.drawOver != nil {
 		p.at = id
 		from, spilled := len(p.s.Ops), e.spilled()
-		xe.drawOver(p, box)
-		p.drawnInk(id, box, from, spilled, xe.draw == nil)
+		xe.more.drawOver(p, box)
+		p.drawnInk(id, box, from, spilled, xe.more.draw == nil)
 	}
-	if xe != nil && xe.rules != nil && xe.rules.debug {
+	if xe != nil && xe.more.rules != nil && xe.more.rules.debug {
 		e.rules.debug(p, id, x, y)
 	}
 	p.focusRing(id, box, st)
+	return kids
 }
 
 // paintKids paints the children of id, which are at (ox, oy), and its
@@ -893,28 +1009,47 @@ func (p *Painter) paintKids(id nodeID, st *cstyle, clips bool, ox, oy float32, b
 			p.child(e.zBuf[i], ox, oy, clips, childPrev, start, prevOK)
 		}
 		e.zBuf = e.zBuf[:base]
-	} else if xe != nil && xe.flow != nil && xe.flow.valid && !p.copying && !noInkCull && finiteRect(p.clip) {
-		fi := xe.flow
+	} else if xe != nil && xe.more.flow != nil && xe.more.flow.valid && !p.copying && !noInkCull && finiteRect(p.clip) {
+		fi := xe.more.flow
 		visA, visB := p.flowVisible(fi, ox, oy)
 		for i := visA; i < visB; i++ {
 			p.child(fi.spans[i].id, ox, oy, clips, childPrev, start, prevOK)
 		}
 	} else {
-		if xe != nil && xe.virt != nil && !p.xf.Set && p.scale > 0 {
+		var pinned nodeID
+		var pinnedY float32
+		if xe != nil && xe.scroll.virt != nil && !p.xf.Set && p.scale > 0 {
 			// A virtual container's rows paint where its offset, snapped
 			// to whole device pixels as a scroll view's is, puts them:
 			// one shift for all, so they keep their places beside each
-			// other.
-			off, _, _ := xe.virt.bar()
+			// other. The header pinned at the top does not scroll, and
+			// while the next header pushes it up it moves with the rows
+			// without dropping below the top of the view.
+			off, _, _ := xe.scroll.virt.bar()
 			s := float64(p.scale)
-			oy += float32(off - math.Floor(off*s+0.5)/s)
+			d := float32(off - math.Floor(off*s+0.5)/s)
+			if pr, ok := xe.scroll.virt.(pinnedRow); ok {
+				if cid, stuckY := pr.pinnedAt(); cid != 0 {
+					pinned = cid
+					if stuckY < 0 && stuckY+d < 0 {
+						pinnedY = oy + d
+					} else {
+						pinnedY = oy - stuckY
+					}
+				}
+			}
+			oy += d
 		}
 		for c := n.first; c != 0; c = e.n(c).next {
-			p.child(c, ox, oy, clips, childPrev, start, prevOK)
+			y := oy
+			if c == pinned {
+				y = pinnedY
+			}
+			p.child(c, ox, y, clips, childPrev, start, prevOK)
 		}
 	}
-	if xe := e.ext[id]; xe != nil && xe.rules != nil {
-		e.rules.dividers(p, id, box, st, xe.rules.dividers)
+	if xe := e.ext[id]; xe != nil && xe.more.rules != nil {
+		e.rules.dividers(p, id, box, st, xe.more.rules.dividers)
 	}
 	return e.ext[id]
 }
@@ -951,7 +1086,7 @@ func (p *Painter) paintStretchLayer(
 	}
 	n := e.n(id)
 	atlases := [2]uint64{e.text.MaskAtlas.Generation(), e.text.ColorAtlas.Generation()}
-	redraw := !sl.drawn || sl.img == nil || sl.atlases != atlases || sl.w != w || sl.h != h ||
+	redraw := !sl.drawn || sl.fleeting || sl.img == nil || sl.atlases != atlases || sl.w != w || sl.h != h ||
 		sl.x0 != x0 || sl.y0 != y0 || sl.scale != s || sl.sx != sx || sl.sy != sy || sl.theme != e.theme ||
 		n.dirty&(dirtyPaint|dirtyPaint<<16) != 0
 	if redraw {
@@ -969,6 +1104,7 @@ func (p *Painter) paintStretchLayer(
 		}
 		ls.Scale = s
 		ls.MaskAtlas, ls.ColorAtlas, ls.Text = p.s.MaskAtlas, p.s.ColorAtlas, p.s.Text
+		uses := e.text.TransientUses()
 		sp := &Painter{
 			e:       e,
 			s:       ls,
@@ -994,6 +1130,7 @@ func (p *Painter) paintStretchLayer(
 			e.forgetPaint(id)
 			return false
 		}
+		sl.fleeting = e.text.TransientUses() != uses
 		sl.img.Changed()
 		p.s.Canvases = append(p.s.Canvases, sl.img)
 		sl.x0, sl.y0, sl.w, sl.h, sl.scale, sl.sx, sl.sy, sl.theme, sl.drawn = x0, y0, w, h, s, sx, sy, e.theme, true
@@ -1048,7 +1185,7 @@ func (p *Painter) focusRing(id nodeID, box Rect, st *cstyle) {
 	if r, ok := e.ext[id].widgetOf().(ringOwner); ok && r.ownRing() {
 		return // the text rings its link with the focus
 	}
-	if x := e.ext[id]; x != nil && x.ring != nil && x.ring.hide {
+	if x := e.ext[id]; x != nil && x.more.ring != nil && x.more.ring.hide {
 		return // the widget rings a part of itself (FocusRing(false))
 	}
 	p.ringAround(id, box, st.radii())
@@ -1058,6 +1195,12 @@ func (p *Painter) focusRing(id nodeID, box Rect, st *cstyle) {
 // returns where the view is among them, how wide they are and the view.
 type sideBar interface {
 	barX() (off, content, view float64)
+}
+
+// pinnedRow is a virtual container whose header pinned at the top paints
+// without the container's scroll-snap shift while it sits at the top.
+type pinnedRow interface {
+	pinnedAt() (nodeID, float32)
 }
 
 // add appends an op. (Not inlined: appending an Op is large to make in
@@ -1184,9 +1327,9 @@ func (p *Painter) background(id nodeID, xe *nodeExt, box Rect, radii, pr [4]floa
 	t := p.e.theme
 	bc := t.shown(st.BorderColor)
 	border := withBorder && st.bordered() && bc.A > 0
-	if xe != nil && xe.material != nil {
+	if xe != nil && xe.more.material != nil {
 		// The material in place of the background, under the border.
-		xe.material.PaintMaterial(p, box, radii)
+		xe.more.material.PaintMaterial(p, box, radii)
 		if border {
 			p.fillStyled(box, pr, style.Transparent, st, bc)
 		}
@@ -1209,9 +1352,9 @@ func gradientBox(p *Painter, xe *nodeExt, box Rect, radii [4]float32, st *cstyle
 	bc := t.Resolve(st.BorderColor)
 	border := st.bordered() && (bc.A > 0 || st.BorderGradient != nil)
 	switch {
-	case xe != nil && xe.material != nil:
+	case xe != nil && xe.more.material != nil:
 		// The material in place of the background, under the border.
-		xe.material.PaintMaterial(p, box, radii)
+		xe.more.material.PaintMaterial(p, box, radii)
 		if border {
 			p.border(box, pr, st, bc)
 		}
@@ -1585,11 +1728,14 @@ func shapeStyle(st cstyle, fam string, size float32) text.Style {
 // ShapeText lays it out at width: cut as a text of that style is, to its
 // MaxLines (one for SingleLine) with its Ellipsis, kept on its lines by
 // NoWrap.
-func shapeParams(s string, st cstyle, fam string, size, width float32) text.Params {
+func shapeParams(sys *text.System, s string, st cstyle, fam string, size, width float32) text.Params {
 	p := text.Params{Text: s, Style: shapeStyle(st, fam, size), Width: width,
 		NoWrap: st.NoWrap, MaxLines: st.MaxLines, Ellipsis: st.Ellipsis}
 	if st.SingleLine {
 		p.MaxLines = 1
+	}
+	if textBoxTrim(&p, st.TextBoxTrim, st.TextBoxEdge) {
+		useTextBoxTrim(sys)
 	}
 	return p
 }
@@ -1615,7 +1761,7 @@ func (c *Context) ShapeText(s string, attrs style.Attr, width float32) *TextLayo
 	if size == 0 {
 		size = e.theme.FontSize
 	}
-	return e.text.Layout(shapeParams(s, st, fam, size, width))
+	return e.text.Layout(shapeParams(e.text, s, st, fam, size, width))
 }
 
 // ShapeRichText lays spans out as a RichText of the window shows them,
@@ -1632,5 +1778,40 @@ func (c *Context) ShapeRichText(spans []Span, attrs style.Attr, width float32) *
 	if size == 0 {
 		size = e.theme.FontSize
 	}
-	return shapeRich(e.text, spans, shapeStyle(st, fam, size), TextShape{Width: width})
+	return shapeRich(e.text, spans, shapeStyle(st, fam, size), TextShape{Width: width, trim: st.TextBoxTrim, edges: st.TextBoxEdge})
+}
+
+// misfitOnce logs the first scene sceneMisfit found, of a window's paints.
+var misfitOnce sync.Once
+
+// sceneMisfit tells what of s points past its lists: a glyph op's glyphs,
+// an effect's index or glyphs, a gradient's stops, a wide color; "" when
+// nothing does.
+func sceneMisfit(s *scene.Scene) string {
+	for i := range s.Ops {
+		op := &s.Ops[i]
+		if op.Kind == scene.OpGlyphs && (op.Start < 0 || op.Start > op.End || int(op.End) > len(s.Glyphs)) {
+			return fmt.Sprintf("op %d of %d: glyphs %d-%d of %d", i, len(s.Ops), op.Start, op.End, len(s.Glyphs))
+		}
+		if op.Kind == scene.OpEffect {
+			if op.Start < 0 || int(op.Start) >= len(s.Effects) {
+				return fmt.Sprintf("op %d of %d: effect %d of %d", i, len(s.Ops), op.Start, len(s.Effects))
+			}
+			if g := s.Effects[op.Start].Glyphs; g != [2]int32{} && (g[0] < 0 || g[0] > g[1] || int(g[1]) > len(s.Glyphs)) {
+				return fmt.Sprintf("op %d of %d: effect glyphs %d-%d of %d", i, len(s.Ops), g[0], g[1], len(s.Glyphs))
+			}
+		}
+		if op.Stops != [2]int32{} && (op.Stops[0] < 0 || op.Stops[0] > op.Stops[1] || int(op.Stops[1]) > len(s.Stops)) {
+			return fmt.Sprintf("op %d of %d: stops %d-%d of %d", i, len(s.Ops), op.Stops[0], op.Stops[1], len(s.Stops))
+		}
+		if op.Wide != 0 && int(op.Wide) > len(s.Wide) {
+			return fmt.Sprintf("op %d of %d: wide colors %d of %d", i, len(s.Ops), op.Wide, len(s.Wide))
+		}
+	}
+	for i := range s.Glyphs {
+		if w := s.Glyphs[i].Wide; w != 0 && int(w) > len(s.Wide) {
+			return fmt.Sprintf("glyph %d of %d: wide colors %d of %d", i, len(s.Glyphs), w, len(s.Wide))
+		}
+	}
+	return ""
 }
