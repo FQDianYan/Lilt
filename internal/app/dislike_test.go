@@ -343,7 +343,9 @@ func TestDislikedRecommendationStaysVisibleAndCanBeSelected(t *testing.T) {
 	a.pl.Cue(a.daily[1:])
 	a.pl.AttachRadio(fmRadio(qqmusic.FMDefault), func(got func([]qqmusic.Track)) { got(a.daily[:1]) })
 	queue := ui.NewTester(func() {
-		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(radixSage(true, 2))).Children(a.queuePane)
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(radixSage(true, 2))).Children(func() {
+			a.queuePane(func() float32 { return 0 }, func() bool { return true })
+		})
 	}, 550, 400)
 	queue.Frame()
 	if row, ok := queue.AccessByRole(ui.RoleButton, skippedRow); !ok || row.Disabled {
@@ -395,6 +397,48 @@ func TestMobileDailyBlacklistPlayback(t *testing.T) {
 	tt.Advance(time.Second)
 	if button, ok := tt.AccessByRole(ui.RoleButton, dislikedLabel); !ok || !button.Disabled {
 		t.Fatal("mobile player did not show the confirmed dislike")
+	}
+}
+
+func TestDailyBlacklistAndPlaybackAccess(t *testing.T) {
+	a := newTestApp()
+	stubPlayerLoads(a)
+	a.profile = &qqmusic.Profile{UserID: 9}
+	a.membership = membershipState{userID: 9, level: qqmusic.MembershipFree, loaded: true}
+	a.route = route{page: pageDaily}
+	a.dailyDislikes = &dailyDislikes{profile: a.profile, ids: map[int64]struct{}{2: {}}, complete: true}
+	tracks := []qqmusic.Track{
+		{ID: 1, PaidPlay: true},
+		{ID: 2, RecommendationAccount: 9, FromDailyRecommendations: true},
+		{ID: 3, Unavailable: true},
+		{ID: 4},
+	}
+	if a.firstDailyPlayable(tracks) != 3 {
+		t.Fatal("play all must skip paid, disliked and unavailable songs")
+	}
+	a.pl.Cue(tracks)
+	if next := a.pl.Upcoming(); next == nil || next.ID != 4 {
+		t.Fatalf("unexpected upcoming track: %+v", next)
+	}
+	a.pl.Jump(1)
+	a.pl.Jump(2)
+	if a.pl.Current().ID != 2 || !a.skipRecommendation(a.pl.Current()) {
+		t.Fatal("only the disliked song should allow manual replay")
+	}
+	a.pl.Next()
+	if a.pl.Current().ID != 4 || len(a.pl.Queue()) != len(tracks) {
+		t.Fatal("automatic playback changed the queue or played an unavailable song")
+	}
+
+	a.toggleSelectIndex(tracks, 1)
+	if caps := a.batchCapabilitiesFor(tracks); !caps.canPlayNow || caps.canPlayNext || caps.canLike {
+		t.Fatal("a disliked selection should allow direct replay but not play-next or like")
+	}
+	a.selectAllLoaded(tracks)
+	a.pl.Cue([]qqmusic.Track{{ID: 5}})
+	a.batchPlayNext(tracks)
+	if q := a.pl.Queue(); len(q) != 2 || q[1].ID != 4 {
+		t.Fatalf("batch play-next queued a blocked song: %+v", q)
 	}
 }
 

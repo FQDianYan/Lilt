@@ -72,7 +72,7 @@ func (a *app) albumHeader(al *qqmusic.AlbumProfile) {
 	}
 	p := a.pal
 	ui.Row().Style(style.Gap(28), style.Align(style.End), style.Padding(0, 0, 26, 0)).Children(func() {
-		ui.Box().Style(style.Width(212), style.Height(212)).Style(style.Radius(14), style.Shadow(style.BoxShadow{X: 0, Y: 18, Blur: 40, Spread: -10, Color: p.cardShade})).Children(func() {
+		ui.Box().Style(style.Width(212), style.Height(212)).Style(style.Radius(14), style.Shadow(heroCoverShadow(p))).Children(func() {
 			a.coverFill(al.PicURL, 600, 14)
 		})
 		ui.Column().Style(style.Grow(1), style.Shrink(1), style.MinWidth(0), style.Gap(8)).Children(func() {
@@ -80,13 +80,14 @@ func (a *app) albumHeader(al *qqmusic.AlbumProfile) {
 			musicText(al.Name).Style(style.FontSize(30), style.FontWeight(800), style.LetterSpacing(-0.6), style.MaxLines(2), style.LineHeight(1.2))
 			a.albumMetaRow(al)
 			a.collectionDescription(al.Description)
-			ui.Row().Style(style.Gap(10), style.Align(style.Center), style.Margin(10, 0, 0, 0)).Children(func() {
+			ui.Row().Style(style.Wrap(true), style.Gap(10), style.Align(style.Center), style.Margin(10, 0, 0, 0)).Children(func() {
 				pillButton(iconPlay, "播放", p.accent, p.onAccent).OnClick(func() {
 					if a.pl.Shuffle() {
 						a.pl.ToggleShuffle()
 					}
-					a.pl.PlayQueue(al.Songs, firstPlayable(al.Songs))
+					a.pl.PlayQueue(al.Songs, 0)
 				})
+				a.batchSelectButton(al.Songs)
 				// Adjacent hit areas keep the icons close without shrinking either target.
 				ui.Row().Key("album-icon-actions").Style(style.Align(style.Center)).Children(func() {
 					a.albumLikeButton(al)

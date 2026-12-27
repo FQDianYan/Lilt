@@ -105,13 +105,8 @@ func (a *app) nowPlayingLayer() {
 		a.viewRevision()
 		return a.settings.backdropStyle()
 	}, func(style, _ string) {
-		switch style {
-		case backdropFrosted:
-			go backdropShader()
-		case backdropFlow:
+		if style == backdropStill || style == backdropFlow {
 			go flowShader()
-		case backdropFog:
-			go fogShader()
 		}
 	})
 	open := func() bool { return a.npOpenFlag() && hasTrack.Get() }
@@ -203,9 +198,7 @@ func (a *app) nowPlayingLayer() {
 			shift.Jump(0)
 			closeVelocity = 0
 			a.backdropCache.clearFade()
-			if a.backdropCache.style != backdropFog {
-				a.backdropCache.canvas = nil
-			}
+			a.backdropCache.canvas = nil
 			a.queueList, a.queueAt, a.wallState.track = nil, -1, 0
 		})
 		inset := func() (ui.Rect, ui.Size) {
@@ -386,17 +379,17 @@ func (a *app) nowPlayingView() {
 						if parts.track != nil {
 							color := ui.Untrack(accent)
 							a.stage(parts.track, color)
-							a.stageBar(parts.track, parts.art, color)
+							a.stageBar(parts.track, parts.art)
 						}
 					})
 				case paneWall:
 					ui.DynamicOn(content.Get, func(parts composition) {
 						if parts.track != nil {
-							a.wallPane(parts.track, parts.art, ui.Untrack(accent), w, h, pointerIn)
+							a.wallPane(parts.track, parts.art, w, h, pointerIn)
 						}
 					})
 				default:
-					a.nowPlayingBody(track, pane, accent, w, h)
+					a.nowPlayingBody(track, pane, w, h)
 				}
 			})
 		})
@@ -404,7 +397,7 @@ func (a *app) nowPlayingView() {
 	})
 }
 
-func (a *app) nowPlayingBody(track func() *qqmusic.Track, selectedPane func() int, accent func() mygostyle.Color, w, h float32) {
+func (a *app) nowPlayingBody(track func() *qqmusic.Track, selectedPane func() int, w, h float32) {
 	pl := a.pl
 
 	coverSize := max(48, npCoverSize(w, h))
@@ -437,9 +430,9 @@ func (a *app) nowPlayingBody(track func() *qqmusic.Track, selectedPane func() in
 					a.songMenu(tr, 22, white.Alpha(0.7), mediaSurface).Style(mygostyle.Margin(0, -8, 0, 0))
 				})
 			})
-			ui.DynamicOn(accent, func(color mygostyle.Color) {
-				a.npRise(a.scrubber(&a.npScrub, white.Alpha(0.18), white.Alpha(0.9), 16, color.Mix(white, 0.35)), 2)
-			})
+			// Borrow space from the track title's bottom margin to clear the quality badge.
+			a.npRise(a.scrubber(&a.npScrub, white.Alpha(0.18), white.Alpha(0.9), 16), 2).
+				Style(mygostyle.When(a.wavyProgress, mygostyle.Margin(-5, 0, 5, 0)))
 			a.npRise(ui.Row().Style(mygostyle.Height(16), mygostyle.Align(mygostyle.Center)), 2).Children(func() {
 				ui.Text(func() string { return clock(position.Get()) }).Style(mygostyle.FontSize(11), mygostyle.FontFeatures("tnum"), mygostyle.TextColor(white.Alpha(0.5)))
 				ui.Spacer()
@@ -458,7 +451,7 @@ func (a *app) nowPlayingBody(track func() *qqmusic.Track, selectedPane func() in
 				a.transport(white, white.Alpha(0.42), white, 28, mediaSurface)
 			})
 			a.npRise(ui.Row().Style(mygostyle.Justify(mygostyle.Center)), 4).Children(func() {
-				a.volumeSlider(white.Alpha(0.7), white.Alpha(0.18), 180, mediaSurface)
+				a.volumeSlider(white.Alpha(0.7), white.Alpha(0.15), 180, mediaSurface)
 			})
 		})
 
@@ -467,11 +460,7 @@ func (a *app) nowPlayingBody(track func() *qqmusic.Track, selectedPane func() in
 		paneSize := pane.Size()
 		pane.Children(func() {
 			spriteTop := ui.NewSignal(float32(16))
-			ui.Show(func() bool {
-				return selectedPane() != paneLyrics
-			}, func() {
-				ui.Box().Style(mygostyle.Height(spriteTop.Get))
-			})
+			paneReady := ui.NewSignal(false)
 			// The pane aligns with the cover after their first layout.
 			layout := ui.OnFrame(func(ui.Frame) bool {
 				if pane.LayoutBounds().H <= 0 || leftSize.Peek().Height <= 0 {
@@ -481,6 +470,7 @@ func (a *app) nowPlayingBody(track func() *qqmusic.Track, selectedPane func() in
 				top := max(rawTop, 16)
 				a.npPaneTop = top
 				spriteTop.Set(top)
+				paneReady.Set(true)
 				return false
 			})
 			ui.Effect(func() { leftSize.Get(); paneSize.Get(); spriteTop.Get(); layout.Start() })
@@ -497,13 +487,13 @@ func (a *app) nowPlayingBody(track func() *qqmusic.Track, selectedPane func() in
 			}, func(parts paneContent) {
 				switch parts.kind {
 				case paneQueue:
-					a.queuePane()
+					a.queuePane(spriteTop.Get, paneReady.Get)
 				case paneLyrics:
 					if parts.track != nil {
 						a.lyricsPaneIn(parts.track, w, h, spriteTop.Get)
 					}
 				case paneComments:
-					a.commentsPane(parts.track)
+					a.commentsPane(parts.track, spriteTop.Get)
 				}
 			})
 		})
@@ -528,6 +518,70 @@ func npSideX(w float32) float32 {
 // npTabsHeight is how tall the row of Now Playing's tabs is, for what is
 // under it to start below it.
 const npTabsHeight = 28
+
+// Desktop Now Playing panes dissolve their content into the backdrop at their
+// top and foot. The top fade appears only once a pane scrolls off its cover-
+// aligned rest position, so at rest its first row or heading stays crisp.
+const (
+	npPaneFadeTop    float32 = 48
+	npPaneFadeBottom float32 = 60
+	npPaneFadeRamp   float32 = 24
+)
+
+// npEdgeFade is a strip along the top or foot of a Now Playing pane that
+// repaints the backdrop over it, so content passing under the edge fades into
+// the backdrop with no seam. top puts the strip on the top edge, clear at its
+// foot; otherwise on the foot, opaque at its foot. alpha gives the backdrop's
+// opacity across the strip from top to foot, and reveal, when not nil, scales
+// it so 0 hides the strip. Pointer input passes through to the pane beneath.
+func (a *app) npEdgeFade(key string, top bool, win func() ui.Rect, height func() float32, alpha func(t float32) float32, reveal ui.Reader[float32]) ui.Element {
+	edge := mygostyle.Of(mygostyle.Position(mygostyle.Absolute), mygostyle.Left(0), mygostyle.Right(0))
+	if top {
+		edge = mygostyle.Of(edge, mygostyle.Top(0))
+	} else {
+		edge = mygostyle.Of(edge, mygostyle.Bottom(0))
+	}
+	el := a.followBackdrop(ui.Box().Key(key)).Style(edge, mygostyle.Height(height)).PassThrough(true)
+	el.Draw(func(p *ui.Painter, r ui.Rect) {
+		scale := float32(1)
+		if reveal != nil {
+			scale = clamp01(reveal.Peek())
+			if scale <= 0.004 {
+				return
+			}
+		}
+		a.backdropOver(p, win(), r, func(t float32) float32 { return scale * alpha(t) })
+	})
+	if reveal != nil {
+		ui.Effect(func() { reveal.Get(); el.Repaint() })
+	}
+	return el
+}
+
+// npPaneEdges wraps a scrolling desktop Now Playing pane with edge fades. The
+// top fade eases in once the list scrolls off its top, and the bottom fade
+// eases out as the list nears its end, so at rest and at either end the
+// visible rows stay crisp.
+func (a *app) npPaneEdges(name string, state *ui.ScrollState, scroll func() ui.Element) ui.Element {
+	size := ui.Current().Size()
+	win := func() ui.Rect {
+		s := size.Peek()
+		return ui.Rect{W: s.Width, H: s.Height}
+	}
+	topReveal := ui.NewMemo(func() float32 { return smoothstep(0, npPaneFadeRamp, state.Y()) })
+	bottomReveal := ui.NewMemo(func() float32 { return smoothstep(0, npPaneFadeRamp, state.MaxY()-state.Y()) })
+	box := ui.Box().Style(mygostyle.Grow(1), mygostyle.MinHeight(0))
+	box.Children(func() {
+		ui.Column().Style(fullPlaybackLayer()).Children(func() {
+			scroll()
+			a.npEdgeFade(name+"-fade-top", true, win, func() float32 { return npPaneFadeTop },
+				func(t float32) float32 { return 1 - smoothstep(0.05, 0.95, t) }, topReveal)
+			a.npEdgeFade(name+"-fade-bottom", false, win, func() float32 { return npPaneFadeBottom },
+				func(t float32) float32 { return smoothstep(0.04, 0.95, t) }, bottomReveal)
+		})
+	})
+	return box
+}
 
 // npCollapseButton uses translucent media controls over the cover's dark
 // backdrop, independently of the appearance of the pages underneath it.
@@ -740,12 +794,12 @@ const (
 
 // stageBar is the slim bar along the foot of the stage: what plays, where
 // it is, and the controls.
-func (a *app) stageBar(tr *qqmusic.Track, art *artwork, accent mygostyle.Color) {
+func (a *app) stageBar(tr *qqmusic.Track, art *artwork) {
 	c := ui.Current()
 	pl := a.pl
 	position := a.playbackPosition()
 	ui.Column().Style(mygostyle.Padding(0, stageBarPadX, stageBarPadY, stageBarPadX), mygostyle.Gap(stageBarGap)).Children(func() {
-		a.npRise(a.scrubber(&a.npScrub, white.Alpha(0.18), white.Alpha(0.9), stageScrubH, accent.Mix(white, 0.35)), 2)
+		a.npRise(a.scrubber(&a.npScrub, white.Alpha(0.18), white.Alpha(0.9), stageScrubH), 2)
 		ui.Row().Style(mygostyle.Gap(14), mygostyle.Align(mygostyle.Center)).Children(func() {
 			ui.Row().Style(mygostyle.Grow(1), mygostyle.Basis(0), mygostyle.MinWidth(0), mygostyle.Gap(stageInfoGap), mygostyle.Align(mygostyle.Center)).Children(func() {
 				// Keep the title and the toast lined up while the cover loads.
@@ -904,21 +958,20 @@ func (a *app) lyricsPaneIn(tr *qqmusic.Track, w, h float32, coverTop func() floa
 					if a.mobile {
 						mobileLyricsMask(scroll)
 					} else if w > 0 {
-						a.followBackdrop(ui.Box().Key("lyrics-fade-top")).Style(mygostyle.Position(mygostyle.Absolute), mygostyle.Top(0), mygostyle.Left(0), mygostyle.Right(0),
-							mygostyle.Height(func() float32 {
-								if coverTop != nil {
-									return min(64, coverTop())
-								}
-								return 64
-							})).PassThrough(true).Draw(func(p *ui.Painter, r ui.Rect) {
-							a.backdropOver(p, ui.Rect{W: w, H: h}, r, func(t float32) float32 { return 1 - smoothstep(0.05, 0.95, t) })
-						})
-						fadeBottom := a.followBackdrop(ui.Box().Key("lyrics-fade-bottom")).Style(mygostyle.Position(mygostyle.Absolute), mygostyle.Bottom(0), mygostyle.Left(0), mygostyle.Right(0),
-							mygostyle.Height(func() float32 { return 76 + 38*browseFade.Get() })).PassThrough(true).Draw(func(p *ui.Painter, r ui.Rect) {
+						win := func() ui.Rect { return ui.Rect{W: w, H: h} }
+						a.npEdgeFade("lyrics-fade-top", true, win, func() float32 {
+							if coverTop != nil {
+								return min(64, coverTop())
+							}
+							return 64
+						}, func(t float32) float32 { return 1 - smoothstep(0.05, 0.95, t) }, nil)
+						fadeBottom := a.npEdgeFade("lyrics-fade-bottom", false, win, func() float32 {
+							return 76 + 38*browseFade.Get()
+						}, func(t float32) float32 {
 							bf := browseFade.Peek()
 							end := 0.95 - 0.25*bf
-							a.backdropOver(p, ui.Rect{W: w, H: h}, r, func(t float32) float32 { return smoothstep(0.04, end, t) })
-						})
+							return smoothstep(0.04, end, t)
+						}, nil)
 						ui.Effect(func() { browseFade.Get(); fadeBottom.Repaint() })
 					}
 				})
@@ -1344,11 +1397,35 @@ func lyricsFollowButton(up func() bool, frameSize ui.Reader[ui.Size]) ui.Element
 	return b
 }
 
+// Desktop queue rows: their height, gap and the pane's top padding, for
+// landing the current row level with the cover beside it.
+const (
+	queuePaneRowHeight float32 = 58
+	queuePaneRowGap    float32 = 2
+)
+
+// queueLanding aligns the Now Playing queue pane with the cover beside it:
+// topPad is the pane's top padding (the cover's top edge), clear is the
+// height of the pane's top edge fade so a short window still lands the
+// current row below it, and ready reports whether that top has settled.
+type queueLanding struct {
+	topPad func() float32
+	clear  float32
+	ready  func() bool
+}
+
 // queuePane lists the whole queue in play order.
-func (a *app) queuePane() {
-	a.queueTracks(&a.queueList, &a.queueAt, palette{
-		dark: true, glass: true, text: white, muted: white.Alpha(0.55), faint: white.Alpha(0.4), hover: white.Alpha(0.08),
-	}).Style(mygostyle.Padding(8, 0, 40, 0))
+func (a *app) queuePane(spriteTop func() float32, ready func() bool) {
+	if a.queueList == nil {
+		a.queueList = ui.NewScrollState()
+	}
+	a.npPaneEdges("queue", a.queueList, func() ui.Element {
+		return a.queueTracks(&a.queueList, &a.queueAt, palette{
+			dark: true, glass: true, text: white, muted: white.Alpha(0.55), faint: white.Alpha(0.4), hover: white.Alpha(0.08),
+		}, &queueLanding{topPad: spriteTop, clear: npPaneFadeTop, ready: ready}).Style(mygostyle.Dynamic(func() mygostyle.Attr {
+			return mygostyle.Padding(spriteTop(), 0, 40, 0)
+		}))
+	})
 }
 
 type playingQueueRow struct {
@@ -1357,7 +1434,10 @@ type playingQueueRow struct {
 }
 
 // queueTracks shares the queue between the page and its floating panel.
-func (a *app) queueTracks(scroll **ui.ScrollState, lastAt *int, p palette) ui.Element {
+// land, when not nil, aligns the Now Playing pane's top padding with the
+// cover and lands the current row there (or below the top fade on a short
+// window) on entry.
+func (a *app) queueTracks(scroll **ui.ScrollState, lastAt *int, p palette, land *queueLanding) ui.Element {
 	pl := a.pl
 	if *scroll == nil {
 		*scroll = ui.NewScrollState()
@@ -1405,19 +1485,19 @@ func (a *app) queueTracks(scroll **ui.ScrollState, lastAt *int, p palette) ui.El
 		i, tr := item.index, item.track
 		playing := func() bool { return activeIndex.Get() == i }
 		skipped := ui.NewMemo(func() bool { a.viewRevision(); return a.skipRecommendation(tr) })
-		row := ui.ButtonBase().Key(i).Style(mygostyle.Height(58), mygostyle.Padding(0, 10),
+		row := ui.ButtonBase().Key(i).Style(mygostyle.Height(queuePaneRowHeight), mygostyle.Padding(0, 10),
 			mygostyle.Gap(14), mygostyle.Radius(12), mygostyle.Align(mygostyle.Center)).FocusRing(false).
 			Label(func() string { return recommendationRowLabel(tr.Name, skipped.Get()) }).ContextMenu(a.queueSongItems(tr, i))
 		hover := glide.background(row, p, playing, allowHover)
 		reveal := rowHoverReveal(row, hover)
-		if !tr.Playable() {
-			row.Style(ui.LiveOpacity(float32(0.4)))
+		if tr.PaidPlay || !tr.Playable() {
+			row.Style(ui.LiveOpacity(a.queueTrackOpacity(tr)))
 		}
 		row.Children(func() {
 			ui.Box().Style(mygostyle.Width(42), mygostyle.Height(42), mygostyle.NoShrink(true)).Children(func() {
 				a.cover(tr.Album.PicURL, 96, 42, 7)
 				if tr.Playable() {
-					show := ui.AnimateTo(func() float32 { return b2f(reveal()) }, ui.Animation{Duration: rowHoverFadeDuration})
+					show := ui.AnimateTo(func() float32 { return b2f(reveal() && a.canPlay(tr)) }, ui.Animation{Duration: rowHoverFadeDuration})
 					if p.glass {
 						ui.Show(playing, func() {
 							ui.Box().Style(fullPlaybackLayer(), mygostyle.Radius(7), mygostyle.Align(mygostyle.Center), mygostyle.Justify(mygostyle.Center),
@@ -1466,7 +1546,7 @@ func (a *app) queueTracks(scroll **ui.ScrollState, lastAt *int, p palette) ui.El
 			ui.Text(clock(tr.Length())).Style(mygostyle.FontSize(12), mygostyle.FontFeatures("tnum"), mygostyle.TextColor(p.faint))
 		})
 		row.OnClick(func() {
-			if tr.Playable() {
+			if a.canPlay(tr) {
 				if playing() && (!skipped.Peek() || pl.Playing()) {
 					pl.TogglePlay()
 				} else {
@@ -1474,9 +1554,9 @@ func (a *app) queueTracks(scroll **ui.ScrollState, lastAt *int, p palette) ui.El
 				}
 			}
 		})
-	}).RowHeight(58)
+	}).RowHeight(queuePaneRowHeight)
 	view := list.Element.Key("queue").TrackScroll(*scroll).Style(mygostyle.Grow(1), mygostyle.MinHeight(0),
-		mygostyle.TextColor(p.text), mygostyle.Gap(2))
+		mygostyle.TextColor(p.text), mygostyle.Gap(queuePaneRowGap))
 	if p.glass {
 		view.ScrollbarStyle(glassScrollbarStyle())
 	} else {
@@ -1487,14 +1567,28 @@ func (a *app) queueTracks(scroll **ui.ScrollState, lastAt *int, p palette) ui.El
 	ui.Effect(func() {
 		a.viewRevision()
 		_, at := pl.PlayOrder()
-		if at >= 0 && at != *lastAt {
-			align := mygostyle.Alignment(0)
-			if *lastAt < 0 {
-				align = mygostyle.Start
-			}
-			list.ScrollTo(at, align)
-			*lastAt = at
+		if at < 0 || at == *lastAt {
+			return
 		}
+		if *lastAt < 0 {
+			if land != nil {
+				if land.ready != nil && !land.ready() {
+					return // Wait for the cover's top to settle before landing on it.
+				}
+				// Land the current row level with the cover top, but clear of
+				// the top edge fade when the cover sits close to the pane top.
+				top := max(0, land.topPad())
+				target := float32(at)*(queuePaneRowHeight+queuePaneRowGap) + top - max(top, land.clear)
+				(*scroll).ScrollTo(0, max(0, target))
+				*lastAt = at
+				return
+			}
+			list.ScrollTo(at, mygostyle.Start)
+			*lastAt = at
+			return
+		}
+		list.ScrollTo(at, 0)
+		*lastAt = at
 	})
 	return view
 }

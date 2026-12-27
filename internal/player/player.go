@@ -37,7 +37,9 @@ const (
 // Player plays a queue of tracks. Its methods run on the main thread;
 // loading happens on goroutines, whose results post brings back there.
 type Player struct {
-	post func(func())
+	// CanPlay checks current account access on the main thread without changing queue order.
+	CanPlay func(*qqmusic.Track) bool
+	post    func(func())
 	// Quality returns the stream level to load, as the settings say.
 	Quality func() string
 	// Normalize returns the volume-balance mode, as the settings say.
@@ -173,6 +175,7 @@ func (p *Player) SuspendForCacheMove() (wait func(context.Context), resume func(
 	sess, hasSession := p.Session()
 	p.playRequest++
 	wasPlaying, selectedSkipped := p.playing, p.selectedSkipped
+	wasLoading := p.loading
 	p.cancelTrackTasks()
 	p.loading = false
 	out, st := p.out, p.stream
@@ -186,7 +189,7 @@ func (p *Player) SuspendForCacheMove() (wait func(context.Context), resume func(
 	p.out, p.stream, p.info = nil, nil, nil
 	p.playing, p.seeking = false, false
 	p.fade.attach(nil, 1)
-	if out != nil || st != nil || wasPlaying {
+	if out != nil || st != nil || wasPlaying || wasLoading {
 		p.gen++
 		p.sync()
 	}
@@ -259,7 +262,7 @@ func (p *Player) ended() {
 		p.sync()
 		return
 	}
-	if p.repeat == RepeatOne && !p.skips(p.track) {
+	if p.repeat == RepeatOne && p.canAutoPlay(p.track) {
 		p.out.Seek(0)
 		p.out.Play()
 		p.sync()
@@ -290,9 +293,17 @@ func (p *Player) PlayQueue(tracks []qqmusic.Track, start int) {
 	if len(tracks) == 0 {
 		return
 	}
+	start = min(max(start, 0), len(tracks)-1)
+	if p.CanPlay != nil {
+		for start < len(tracks) && !p.CanPlay(&tracks[start]) {
+			start++
+		}
+		if start == len(tracks) {
+			return
+		}
+	}
 	p.playRequest++
 	p.endRadio()
-	start = min(max(start, 0), len(tracks)-1)
 	p.queueSession++
 	p.queue = append([]qqmusic.Track(nil), tracks...)
 	p.order = make([]int, len(p.queue))
@@ -311,6 +322,35 @@ func (p *Player) PlayQueue(tracks []qqmusic.Track, start int) {
 // playback. With nothing playing, it queues t for when playback starts.
 func (p *Player) PlayNext(t qqmusic.Track) {
 	p.insertNext(t)
+	p.sync()
+}
+
+// PlayNextBatch inserts all playable tracks after the current track in play
+// order in a single queue update. With nothing playing, it queues them for
+// when playback starts.
+func (p *Player) PlayNextBatch(tracks []qqmusic.Track) {
+	playable := make([]qqmusic.Track, 0, len(tracks))
+	for _, t := range tracks {
+		if t.Playable() {
+			playable = append(playable, t)
+		}
+	}
+	if len(playable) == 0 {
+		return
+	}
+	start := len(p.queue)
+	p.queue = append(p.queue, playable...)
+	indices := make([]int, len(playable))
+	for i, t := range playable {
+		indices[i] = start + i
+		if p.radioIDs != nil {
+			p.radioIDs[t.ID]++
+		}
+	}
+	// A menu can insert while the queue view is being built. Keep its copy
+	// of the old order intact until the next build.
+	p.order = slices.Insert(slices.Clone(p.order), p.at+1, indices...)
+	p.markQueueChanged()
 	p.sync()
 }
 
@@ -410,7 +450,7 @@ func (p *Player) Remove(i int) {
 // gives as the queue nears its end, until something else is played. The
 // radio's name says which it is. feed calls got on the main thread.
 func (p *Player) PlayRadio(name string, tracks []qqmusic.Track, feed func(got func([]qqmusic.Track))) {
-	first := slices.IndexFunc(tracks, func(t qqmusic.Track) bool { return !p.skips(&t) })
+	first := slices.IndexFunc(tracks, func(t qqmusic.Track) bool { return p.canAutoPlay(&t) })
 	if first < 0 {
 		return
 	}
@@ -490,7 +530,7 @@ func (p *Player) refill() {
 		return
 	}
 	// Retained, skipped songs do not count as buffered playback.
-	if next := p.automaticAt(p.at, 1, false); next >= 0 && p.automaticAt(next, 1, false) >= 0 {
+	if next := p.automaticAt(p.at, 1, false); !p.awaiting && next >= 0 && p.automaticAt(next, 1, false) >= 0 {
 		return
 	}
 	p.feeding = true
@@ -501,13 +541,13 @@ func (p *Player) refill() {
 		}
 		p.feeding = false
 		p.appendTracks(more)
-		next := p.automaticAt(p.at, 1, false)
-		switch {
-		case !p.awaiting:
-		case next >= 0:
+		if !p.awaiting {
+			return
+		}
+		if at := p.automaticAt(p.at, 1, false); at >= 0 {
 			p.awaiting = false
-			p.load(next)
-		default:
+			p.load(at)
+		} else {
 			// The radio has nothing more: it stops at its end.
 			p.awaiting, p.playing = false, false
 			p.err = "电台暂时没有更多歌曲"
@@ -605,6 +645,10 @@ func (p *Player) Loading() bool { return p.loading || p.awaiting || p.playing &&
 
 func (p *Player) buffering() bool { return p.out != nil && p.out.Buffering() }
 
+// ActiveAudio reports whether audio is actively playing, loading, or still
+// completing a pause fade-out and should stay opted out of background CPU throttling.
+func (p *Player) ActiveAudio() bool { return p.playing || p.loading || p.fade.fadingOut() }
+
 // Ready reports whether the current track has loaded, to play.
 func (p *Player) Ready() bool { return p.out != nil }
 
@@ -651,6 +695,10 @@ func (p *Player) skips(tr *qqmusic.Track) bool {
 	return tr != nil && p.SkipAutomatic != nil && p.SkipAutomatic(tr)
 }
 
+func (p *Player) canAutoPlay(tr *qqmusic.Track) bool {
+	return (p.CanPlay == nil || p.CanPlay(tr)) && !p.skips(tr)
+}
+
 // automaticAt searches the existing play order without changing the visible queue.
 func (p *Player) automaticAt(at, step int, wrap bool) int {
 	for range p.order {
@@ -661,7 +709,7 @@ func (p *Player) automaticAt(at, step int, wrap bool) int {
 			}
 			at = (at + len(p.order)) % len(p.order)
 		}
-		if !p.skips(&p.queue[p.order[at]]) {
+		if p.canAutoPlay(&p.queue[p.order[at]]) {
 			return at
 		}
 	}
@@ -720,7 +768,7 @@ func (p *Player) Prev() {
 // Jump plays the queue's track i.
 func (p *Player) Jump(i int) {
 	for k, v := range p.order {
-		if v == i {
+		if v == i && (p.CanPlay == nil || p.CanPlay(&p.queue[i])) {
 			p.playRequest++
 			p.loadSelected(k)
 			return
@@ -1166,7 +1214,7 @@ func (p *Player) loadSkipping(at, skipped int, play bool, from time.Duration, se
 				p.err = err.Error()
 				unavailable := errors.Is(err, qqmusic.ErrUnavailable)
 				if unavailable {
-					p.err = "这首歌需要 VIP 才能播放"
+					p.err = "这首歌暂时无法播放，可能需要购买单曲或开通会员"
 				}
 				// Skip only per-track unplayable errors while actively trying to play.
 				if p.playing && unavailable {

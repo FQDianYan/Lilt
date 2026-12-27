@@ -647,11 +647,10 @@ func mobilePaletteArt(img image.Image) *artwork {
 func renderMobileBackdrop(art *artwork, tint s.Color, style string, w, h int, drift float32) *image.RGBA {
 	tt := ui.NewTester(func() {
 		ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill)).Draw(func(p *ui.Painter, r ui.Rect) {
-			if style == backdropFlow {
-				drawFlowWithAlpha(p, r, art, tint, drift, 1, make(map[string]any, 6))
-				return
+			if style != backdropFlow {
+				drift = 0
 			}
-			drawMobileBackdropLayer(p, r, art, tint, 1)
+			drawFlowWithAlpha(p, r, art, tint, drift, 1, make(map[string]any, 6))
 		})
 	}, float32(w), float32(h))
 	img := tt.Image()
@@ -685,6 +684,63 @@ func mobilePlayerTester(a *app, mode *ui.Signal[int]) *ui.Tester {
 	tt.SetInsets(32, 0, 24, 0)
 	tt.Advance(time.Second)
 	return tt
+}
+
+// A finger drifting vertically or reversing near its start used to cancel the seek preview.
+func TestMobileScrubTouchCapture(t *testing.T) {
+	for _, effect := range progressEffects {
+		t.Run(effect.id, func(t *testing.T) {
+			a := mobileArtPlayerApp(2)
+			a.settings.setProgressEffect(effect.id)
+			a.pl.Seek(50 * time.Second)
+			tt := mobilePlayerTester(a, ui.NewSignal(0))
+			defer tt.Close()
+			r := find(t, tt, "播放进度")
+			point := func(fraction, dy float32) ui.Point {
+				return ui.Point{X: r.X + fraction*r.W, Y: r.Center().Y + dy}
+			}
+			tt.FingerDown(point(.25, 12))
+			tt.FingerMove(point(.27, 38))
+			tt.FingerMove(point(.75, 64))
+			if !tt.HasExactText("2:30") || a.pl.Position() != 50*time.Second {
+				t.Fatal("diagonal drag lost its preview or sought before release")
+			}
+			tt.FingerMove(point(.25, -55))
+			end := point(.5, -70)
+			tt.FingerMove(end)
+			tt.FingerUp(end)
+			if a.pl.Position() != 100*time.Second || a.pl.Playing() {
+				t.Fatalf("release after reversal: position %v, playing %v", a.pl.Position(), a.pl.Playing())
+			}
+			tt.FingerDown(point(.5, 0))
+			tt.FingerMove(point(.75, 50))
+			tt.FingerCancel()
+			if a.pl.Position() != 100*time.Second || !tt.HasExactText("1:40") || a.npScrub.held {
+				t.Fatal("system cancellation did not restore the original position")
+			}
+		})
+	}
+}
+
+// A glass scrub can start above or below the visible track without changing the layout.
+func TestMobileGlassScrubTouchArea(t *testing.T) {
+	a := mobileArtPlayerApp(2)
+	a.settings.setProgressEffect(progressGlass)
+	tt := mobilePlayerTester(a, ui.NewSignal(0))
+	defer tt.Close()
+	r := find(t, tt, "播放进度")
+	for i, dy := range []float32{-23, 23} {
+		fraction := float32(.25 + .5*float32(i))
+		p := ui.Point{X: r.X + r.W*fraction, Y: r.Center().Y + dy}
+		tt.FingerDown(p)
+		if !a.npScrub.held {
+			t.Errorf("missed press at %g from the track", dy)
+		}
+		tt.FingerUp(p)
+		if a.pl.Position() != time.Duration(50+100*i)*time.Second || find(t, tt, "播放进度") != r {
+			t.Errorf("tap at %g: position %v or track bounds changed", dy, a.pl.Position())
+		}
+	}
 }
 
 func mobileLyricTestLines(translated bool) []lyrics.Line {
@@ -775,8 +831,9 @@ func findCoverRect(t *testing.T, tt *ui.Tester, label string) ui.Rect {
 	return r
 }
 
-// Mobile flow follows the setting while mounted, crossfades songs, and only
-// advances its clock while playing with motion allowed.
+// Mobile flow follows the setting while mounted, crossfades songs, only
+// advances its clock while playing with motion allowed, and the static default
+// holds the flow's first frame.
 func TestMobileBackdropFlow(t *testing.T) {
 	a := mobileArtPlayerApp(4)
 	a.pl.Hold(0)
@@ -798,12 +855,19 @@ func TestMobileBackdropFlow(t *testing.T) {
 		colorDistance(midTint, flowTint) < 3 || colorDistance(midTint, secondTint) < 3 {
 		t.Fatalf("flow backdrop jumped instead of crossfading: %v -> %v -> %v", flowTint, midTint, secondTint)
 	}
-	a.settings.setBackdropStyle(backdropFrosted)
+	a.settings.setBackdropStyle(backdropStill)
 	a.refreshView()
 	tt.Frame()
 	staticTint := sampleBackdrop(tt.Image())
-	if colorDistance(secondTint, staticTint) < 8 {
-		t.Fatalf("flow and static backdrops look alike: %v vs %v", secondTint, staticTint)
+	tr := a.pl.Current()
+	art := a.art.art[qqmusic.Sized(tr.Album.PicURL, 600)]
+	flowStart := sampleBackdrop(renderMobileBackdrop(art, art.tint, backdropFlow, 80, 160, 0))
+	if colorDistance(staticTint, flowStart) > 2 {
+		t.Fatalf("static backdrop does not match the flow's first frame: %v vs %v", staticTint, flowStart)
+	}
+	tt.Advance(time.Second)
+	if settled := sampleBackdrop(tt.Image()); settled != staticTint {
+		t.Fatalf("static backdrop drifted to %v, want %v", settled, staticTint)
 	}
 
 	var state mobileBackdropState
@@ -823,7 +887,7 @@ func TestMobileBackdropFlow(t *testing.T) {
 	}
 }
 
-// Portrait frosted mobile backdrops look luminous on normal and dark covers while capping bright covers for white text and controls.
+// Portrait default mobile backdrops look luminous on normal and dark covers while capping bright covers for white text and controls.
 func TestMobileBackdropPortraitTone(t *testing.T) {
 	const w, h = 180, 390
 	band := func(img *image.RGBA, y0, y1 float64) (r, g, b, luma float64) {
@@ -832,25 +896,25 @@ func TestMobileBackdropPortraitTone(t *testing.T) {
 	}
 
 	normal := mobileSolidArt(color.RGBA{R: 210, G: 90, B: 80, A: 255})
-	normalImg := renderMobileBackdrop(normal, normal.tint, backdropFrosted, w, h, 0)
+	normalImg := renderMobileBackdrop(normal, normal.tint, backdropStill, w, h, 0)
 	nr, ng, nb, nl := band(normalImg, 0.20, 0.50)
 	if nl < 0.40 || nr-nb < 0.25 {
 		t.Fatalf("normal cover upper-middle too dim or muted: RGB=(%.3f, %.3f, %.3f), luma=%.3f", nr, ng, nb, nl)
 	}
 
 	dark := mobileSolidArt(color.RGBA{R: 35, G: 45, B: 80, A: 255})
-	darkImg := renderMobileBackdrop(dark, dark.tint, backdropFrosted, w, h, 0)
+	darkImg := renderMobileBackdrop(dark, dark.tint, backdropStill, w, h, 0)
 	_, _, _, darkLuma := band(darkImg, 0.20, 0.50)
 	if darkLuma < 0.25 {
 		t.Fatalf("dark cover upper-middle luma %.3f is not lifted enough", darkLuma)
 	}
 
 	bright := mobileSolidArt(color.RGBA{R: 255, G: 255, B: 255, A: 255})
-	brightImg := renderMobileBackdrop(bright, bright.tint, backdropFrosted, w, h, 0)
+	brightImg := renderMobileBackdrop(bright, bright.tint, backdropStill, w, h, 0)
 	_, _, _, topLuma := band(brightImg, 0.0, 0.16)
 	_, _, _, middleLuma := band(brightImg, 0.20, 0.50)
 	_, _, _, lowerLuma := band(brightImg, 0.56, 1.0)
-	if topLuma > 0.45 || middleLuma > 0.56 || lowerLuma > 0.44 {
+	if topLuma > 0.60 || middleLuma > 0.62 || lowerLuma > 0.56 {
 		t.Fatalf("white cover luma top=%.3f middle=%.3f lower=%.3f", topLuma, middleLuma, lowerLuma)
 	}
 }
@@ -907,13 +971,13 @@ func TestMobileBackdropPortraitFlow(t *testing.T) {
 	}
 }
 
-// With NM_FRAMES set, saves mobile Now Playing for frosted and flow backdrops across three cover palettes.
+// With NM_FRAMES set, saves mobile Now Playing for default and flow backdrops across three cover palettes.
 func TestMobileBackdropFrames(t *testing.T) {
 	if os.Getenv("NM_FRAMES") == "" {
 		t.Skip("set NM_FRAMES to inspect mobile backdrop tones")
 	}
 	for _, palette := range mobileBackdropPalettes {
-		for _, style := range []string{backdropFrosted, backdropFlow} {
+		for _, style := range []string{backdropStill, backdropFlow} {
 			a := mobileArtPlayerApp(1)
 			a.settings.setBackdropStyle(style)
 			tr := a.pl.Current()

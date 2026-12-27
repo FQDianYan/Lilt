@@ -165,9 +165,15 @@ func (a *app) mobileSettings() {
 		})
 	})
 	group := func(title string, body func()) {
-		ui.Column().Key(title).Style(s.Gap(7)).Children(func() {
-			ui.Text(title).Style(s.Margin(0, 16), s.FontSize(14), s.FontWeight(600), s.TextColor(p.muted))
-			ui.Column().Style(s.Radius(22), s.Padding(0, mobileCardPadding), s.Background(mobileSettingsSurface(p)), s.BorderWidth(mobileCardBorder), s.BorderColor(p.hairline)).Dividers(s.Rule{Width: 1, Color: p.hairline}).Children(body)
+		cardStyle := s.Of(s.Radius(22), s.Padding(0, mobileCardPadding), s.Background(mobileSettingsSurface(p)), s.BorderWidth(mobileCardBorder), s.BorderColor(p.hairline))
+		titleColor := p.muted
+		if !p.dark {
+			cardStyle = s.Of(s.Padding(0, mobileCardPadding), mobileFloatingCardStyle(false, 20))
+			titleColor = p.faint
+		}
+		ui.Column().Key(title).Style(s.Gap(8)).Children(func() {
+			ui.Text(title).Style(s.Margin(0, 16), s.FontSize(13.5), s.FontWeight(600), s.TextColor(titleColor))
+			ui.Column().Style(cardStyle).Dividers(s.Rule{Width: 1, Color: p.hairline}).Children(body)
 		})
 	}
 	save := func() { cfg.save(); a.redraw() }
@@ -215,7 +221,7 @@ func (a *app) mobileSettings() {
 					})
 				})
 			})
-			group("常规", func() {
+			group("外观", func() {
 				modes := []string{"system", "light", "dark"}
 				at := 0
 				for i, id := range modes {
@@ -223,8 +229,24 @@ func (a *app) mobileSettings() {
 						at = i
 					}
 				}
-				a.mobileSelect("外观", []string{"跟随系统", "浅色", "深色"}, at, func(i int) { cfg.Appearance = modes[i]; a.changed() })
+				a.mobileSelect("主题模式", []string{"跟随系统", "浅色", "深色"}, at, func(i int) { cfg.Appearance = modes[i]; a.changed() })
 				choice("底部玻璃", cfg.mobileGlassStyle(), mobileGlassStyles, cfg.setMobileGlassStyle)
+				mobileSettingRow(p, "播放页动态背景", func() {
+					flow := ui.NewSignal(cfg.backdropStyle() == backdropFlow)
+					ui.SwitchBase(flow).Label("切换播放页动态背景").Style(s.Width(48), s.Height(48), s.Align(s.Center), s.Justify(s.Center)).OnChange(func() {
+						if flow.Peek() {
+							cfg.setBackdropStyle(backdropFlow)
+						} else {
+							cfg.setBackdropStyle(backdropStill)
+						}
+						save()
+					}).Children(func() {
+						ui.Row().Style(s.Width(48), s.Height(28), s.Padding(2), s.Radius(14), s.Background(radixSage(p.dark, 8)), s.When(flow, s.Background(radixGreen(p.dark, 9))), ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: 150 * time.Millisecond}, Colors: true})).Children(func() {
+							ui.Box().Style(s.Width(24), s.Height(24), s.Radius(12), s.Background(radixPaper), ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: 160 * time.Millisecond}, Pose: true}), s.When(flow, s.X(20)))
+						})
+					})
+				})
+				choice("进度条样式", cfg.progressEffect(), progressEffects, cfg.setProgressEffect)
 			})
 			group("播放与音质", func() {
 				levels, selected := qualityOptions(cfg.Quality)
@@ -240,24 +262,8 @@ func (a *app) mobileSettings() {
 						})
 					})
 				})
-				choice("进度条特效", cfg.progressEffect(), progressEffects, cfg.setProgressEffect)
-				mobileSettingRow(p, "动态背景", func() {
-					flow := ui.NewSignal(cfg.backdropStyle() == backdropFlow)
-					ui.SwitchBase(flow).Label("切换动态背景").Style(s.Width(48), s.Height(48), s.Align(s.Center), s.Justify(s.Center)).OnChange(func() {
-						if flow.Peek() {
-							cfg.setBackdropStyle(backdropFlow)
-						} else {
-							cfg.setBackdropStyle(backdropFrosted)
-						}
-						save()
-					}).Children(func() {
-						ui.Row().Style(s.Width(48), s.Height(28), s.Padding(2), s.Radius(14), s.Background(radixSage(p.dark, 8)), s.When(flow, s.Background(radixGreen(p.dark, 9))), ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: 150 * time.Millisecond}, Colors: true})).Children(func() {
-							ui.Box().Style(s.Width(24), s.Height(24), s.Radius(12), s.Background(radixPaper), ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: 160 * time.Millisecond}, Pose: true}), s.When(flow, s.X(20)))
-						})
-					})
-				})
 			})
-			group("缓存", func() {
+			group("存储与缓存", func() {
 				sizes := make([]string, len(cacheLimits))
 				selected := 2
 				for i, l := range cacheLimits {
@@ -276,7 +282,7 @@ func (a *app) mobileSettings() {
 					})
 				}
 			})
-			group("关于与更新", func() {
+			group("应用与更新", func() {
 				a.mobileSettingsUpdateRow(p)
 				mobileSettingRow(p, "自动检查更新", func() {
 					auto := ui.NewSignal(cfg.autoCheckUpdates())
@@ -292,12 +298,14 @@ func (a *app) mobileSettings() {
 				})
 				mobileSettingRow(p, "问题反馈", func() {
 					ui.ButtonBase().Label("打开问题反馈").Style(
-						s.Height(48), s.MinWidth(48), s.NoShrink(true), s.Padding(0, 8), s.Margin(0, -8, 0, 0),
-						s.Align(s.Center), s.Justify(s.Center), s.Radius(12), s.Pressed(s.Background(p.press)),
+						s.Height(48), s.NoShrink(true), s.Padding(0, 8), s.Margin(0, -8, 0, 0),
+						s.Direction(s.Horizontal), s.Align(s.Center), s.Justify(s.Center), s.Gap(4), s.Radius(12),
+						s.Pressed(s.Background(p.press), s.Scale(0.975)),
 					).OnClick(func() {
 						ui.Current().OpenURL("https://github.com/Amamiya23/Lilt/issues")
 					}).Children(func() {
-						ui.Text("打开").Style(s.FontSize(14), s.FontWeight(500), s.TextColor(p.accent))
+						ui.Text("GitHub").Style(s.FontSize(14), s.FontWeight(400), s.TextColor(p.muted), s.SingleLine(true))
+						ui.Icon(iconArrowUpRight).Style(s.Width(15), s.Height(15), s.TextColor(p.muted), s.Opacity(0.8))
 					})
 				})
 			})
@@ -307,7 +315,7 @@ func (a *app) mobileSettings() {
 }
 
 func (a *app) mobileSettingsUpdateRow(p palette) {
-	ui.Row().Key("update").Style(s.MinHeight(64), s.Padding(10, 0), s.Align(s.Center), s.Gap(10)).Children(func() {
+	ui.Row().Key("update").Style(s.MinHeight(68), s.Padding(12, 0), s.Align(s.Center), s.Gap(10)).Children(func() {
 		ui.Column().Style(s.Grow(1), s.Basis(0), s.MinWidth(0), s.Gap(3), s.Align(s.Start)).Children(func() {
 			ui.Row().Style(s.Align(s.Center), s.Gap(7), s.MinWidth(0)).Children(func() {
 				ui.Text("软件更新").Style(s.FontSize(15), s.FontWeight(500), s.TextColor(p.text), s.SingleLine(true))
@@ -349,30 +357,43 @@ func (a *app) mobileSettingsUpdateRow(p palette) {
 			a.viewRevision()
 			return a.update.checking && a.update.state == updateIdle
 		}).Style(
-			s.Height(36), s.MinWidth(60), s.NoShrink(true), s.Padding(0, 12),
+			s.Height(32), s.MinWidth(60), s.NoShrink(true), s.Padding(0, 13),
 			s.Align(s.Center), s.Justify(s.Center), s.Radius(999),
 			s.Dynamic(func() s.Attr {
 				a.viewRevision()
 				switch a.update.state {
-				case updateAvailable, updateDownloading, updateInstalling, updateReady:
+				case updateAvailable, updateDownloading, updateInstalling:
 					return s.Of(s.Background(radixGreen(p.dark, 3)), s.BorderWidth(1), s.BorderColor(radixGreen(p.dark, 6)))
+				case updateReady:
+					return s.Of(s.Background(radixGreen(p.dark, 9)), s.BorderWidth(1), s.BorderColor(s.Transparent))
 				case updateFailed:
 					return s.Of(s.Background(radixRed(p.dark, 3)), s.BorderWidth(1), s.BorderColor(radixRed(p.dark, 6)))
 				default:
-					return s.Of(s.Background(s.Transparent), s.BorderWidth(0))
+					bg := radixSage(false, 3)
+					if p.dark {
+						bg = radixSage(true, 4)
+					}
+					return s.Of(s.Background(bg), s.BorderWidth(1), s.BorderColor(p.hairline))
 				}
 			}),
+			s.Disabled(s.Opacity(0.55)),
 			s.Pressed(s.Background(p.press), s.Scale(0.96)),
 			ui.Animate(&ui.Transition{Animation: ui.Snappy, Colors: true, Pose: true}),
 		).OnClick(a.action(a.mobileUpdateActionClick)).Children(func() {
 			ui.Text(func() string { a.viewRevision(); return mobileUpdateAction(a) }).Style(
-				s.FontSize(13.5), s.FontWeight(600), s.FontFeatures("tnum"), s.SingleLine(true),
+				s.FontSize(13), s.FontWeight(600), s.FontFeatures("tnum"), s.SingleLine(true),
 				s.TextColor(func() s.Color {
 					a.viewRevision()
-					if a.update.state == updateFailed {
+					switch a.update.state {
+					case updateReady:
+						return radixPaper
+					case updateFailed:
 						return radixRed(p.dark, 11)
+					case updateAvailable, updateDownloading, updateInstalling:
+						return radixGreen(p.dark, 11)
+					default:
+						return p.text
 					}
-					return radixGreen(p.dark, 11)
 				}),
 			)
 		})

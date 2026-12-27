@@ -35,14 +35,14 @@ func (a *app) queueButton() {
 			box := size.Get()
 			height := min(float32(len(a.pl.Queue())*60+68), 460, box.Height-topBarFor(c)-playerBarHeight-24)
 			return s.Of(s.Width(min(320, box.Width-32)), s.Height(max(68, height)))
-		}), s.Padding(8, 0), s.Radius(14), s.Background(pop.fill), s.TextColor(p.text), s.BorderWidth(0.5), s.BorderColor(pop.edge),
-			s.Shadow(s.BoxShadow{Y: 8, Blur: 24, Spread: -4, Color: radixInk.Alpha(0.2)})).Label("播放列表")
+		}), s.Padding(8, 0), s.Radius(14), s.Background(pop.fill), s.TextColor(p.text), s.BorderWidth(pop.border), s.BorderColor(pop.edge),
+			s.Shadow(pop.shadow)).Label("播放列表")
 		panel.OnShortcut(0, ui.KeySpace, a.pl.TogglePlay)
 		ui.Row().Style(s.Height(40), s.Padding(0, inset+10), s.Gap(8), s.Align(s.Center)).Children(func() {
 			ui.Text("播放列表").Style(s.FontSize(15), s.FontWeight(700))
 			ui.Text(func() string { a.viewRevision(); return strconv.Itoa(len(a.pl.Queue())) }).
 				Style(s.FontSize(12), s.FontFeatures("tnum"), s.TextColor(p.muted))
 		})
-		a.queueTracks(&a.queuePopup, &a.queuePopupAt, p).Style(s.Padding(4, inset, 8, inset)).ScrollbarInsets(s.Pad(4, 0, 8, 0))
+		a.queueTracks(&a.queuePopup, &a.queuePopupAt, p, nil).Style(s.Padding(4, inset, 8, inset)).ScrollbarInsets(s.Pad(4, 0, 8, 0))
 	}, ui.Placement{Side: ui.SideTop, Align: s.End, Offset: (playerBarHeight-32)/2 + 8})
 }

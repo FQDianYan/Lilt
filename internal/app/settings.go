@@ -61,11 +61,7 @@ type settings struct {
 	MobileGlassStyle string `json:"mobileGlassStyle,omitempty"`
 	// SidebarMaterial selects solid or the platform's available translucent materials.
 	SidebarMaterial string `json:"sidebarMaterial,omitempty"`
-	// Smoke makes the progress bars comets trailing smoke as music plays,
-	// for a few percent of a core: the listener turns it on.
-	Smoke bool `json:"smoke"`
-	// ProgressEffect selects the progress bar's look. Empty keeps the old
-	// Smoke choice when reading settings saved before the effect selector.
+	// ProgressEffect styles playback progress and the Now Playing volume slider.
 	ProgressEffect string `json:"progressEffect,omitempty"`
 	// LyricsStage shows lyrics on the stage, Folia's style, in Now
 	// Playing, rather than scrolling.
@@ -89,9 +85,11 @@ type settings struct {
 	Normalize bool `json:"volumeBalance"`
 	// VolumeBalance selects how far QQ's measured loudness is lifted.
 	VolumeBalance string `json:"volumeBalanceMode,omitempty"`
-	// Fog is the old backdrop switch, kept for settings saved before the selector.
+	// Fog is the old backdrop switch, kept so settings saved before the
+	// selector still load; it now selects the flow.
 	Fog bool `json:"fog"`
-	// BackdropStyle selects how Now Playing paints the cover behind it.
+	// BackdropStyle selects how Now Playing paints the cover behind it:
+	// still, or flow when the backdrop switch is on.
 	BackdropStyle string `json:"backdropStyle,omitempty"`
 	// AppIcon is where the app's icon shows on macOS (appIcons); elsewhere
 	// it is always in the notification area.
@@ -115,7 +113,7 @@ type settings struct {
 }
 
 func defaultSettings() settings {
-	return settings{NotchActivity: true, Quality: "exhigh", Appearance: "system", SidebarMaterial: "acrylic", Volume: 0.8, PlaybackFade: true, Normalize: true, AppIcon: "dock-and-menubar", CacheMB: 2048}
+	return settings{NotchActivity: true, Quality: "exhigh", Appearance: "system", SidebarMaterial: "acrylic", ProgressEffect: progressGlass, Volume: 0.8, PlaybackFade: true, Normalize: true, AppIcon: "dock-and-menubar", CacheMB: 2048}
 }
 
 func (s settings) autoCheckUpdates() bool {
@@ -153,59 +151,53 @@ func (s *settings) setVolumeBalance(mode string) {
 }
 
 const (
-	progressStandard = "standard"
-	progressSmoke    = "smoke"
 	progressSquiggly = "squiggly"
+	progressGlass    = "glass"
 )
 
 var progressEffects = []struct{ id, label string }{
-	{progressStandard, "标准"},
-	{progressSmoke, "烟雾"},
+	{progressGlass, "标准"},
 	{progressSquiggly, "波浪"},
 }
 
 func (s settings) progressEffect() string {
-	switch s.ProgressEffect {
-	case progressStandard, progressSmoke, progressSquiggly:
-		return s.ProgressEffect
+	if s.ProgressEffect == progressSquiggly {
+		return progressSquiggly
 	}
-	if s.Smoke {
-		return progressSmoke
-	}
-	return progressStandard
+	// Unset and retired standard/smoke choices use the new default.
+	return progressGlass
 }
 
 func (s *settings) setProgressEffect(effect string) {
 	s.ProgressEffect = effect
-	s.Smoke = effect == progressSmoke
 }
 
 const (
-	backdropFrosted = "frosted"
-	backdropFlow    = "flow"
-	backdropFog     = "fog"
+	// backdropStill holds the flow on its first frame. Its saved id stays
+	// "frosted" so settings written before the default matched the flow still load.
+	backdropStill = "frosted"
+	backdropFlow  = "flow"
+	// legacyBackdropFog is the removed fog backdrop; it was animated, so it
+	// loads as the flow.
+	legacyBackdropFog = "fog"
 )
-
-var backdropStyles = []struct{ id, label string }{
-	{backdropFrosted, "关闭"},
-	{backdropFlow, "流光"},
-	{backdropFog, "烟雾"},
-}
 
 func (s settings) backdropStyle() string {
 	switch s.BackdropStyle {
-	case backdropFrosted, backdropFlow, backdropFog:
+	case backdropStill, backdropFlow:
 		return s.BackdropStyle
+	case legacyBackdropFog:
+		return backdropFlow
 	}
 	if s.Fog {
-		return backdropFog
+		return backdropFlow
 	}
-	return backdropFrosted
+	return backdropStill
 }
 
 func (s *settings) setBackdropStyle(style string) {
 	s.BackdropStyle = style
-	s.Fog = style == backdropFog
+	s.Fog = false
 }
 
 func settingsPath() (string, error) {
@@ -266,6 +258,7 @@ func loadSettings() settings {
 		s.path = path
 		s.readLegacyUpdateSettings()
 	}
+	s.ProgressEffect = s.progressEffect()
 	s.normalizeLyrics()
 	return s
 }

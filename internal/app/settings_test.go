@@ -257,27 +257,37 @@ func TestSidebarMaterialSettings(t *testing.T) {
 	}
 }
 
-// Choosing a progress effect from the dropdown saves it across launches and replaces the old smoke-only choice.
+// Existing wave choices survive upgrades and retired effects fall back to glass.
+func TestProgressEffectMigration(t *testing.T) {
+	for _, saved := range []string{
+		`{}`, `{"smoke":true}`, `{"progressEffect":"standard"}`, `{"progressEffect":"smoke"}`,
+		`{"progressEffect":""}`, `{"progressEffect":"unknown"}`,
+	} {
+		s := defaultSettings()
+		if err := json.Unmarshal([]byte(saved), &s); err != nil {
+			t.Fatal(err)
+		}
+		if got := s.progressEffect(); got != progressGlass {
+			t.Fatalf("%s resolved to %q, want %q", saved, got, progressGlass)
+		}
+	}
+	if got := (settings{ProgressEffect: "squiggly"}).progressEffect(); got != progressSquiggly {
+		t.Fatalf("saved wave resolved to %q", got)
+	}
+}
+
+// Choosing a progress effect in settings persists across launches.
 func TestProgressEffectSettings(t *testing.T) {
 	a := newTestApp()
 	a.settings = defaultSettings()
-	a.settings.setVolumeBalance(volumeBalanceHigh)
-	if err := json.Unmarshal([]byte("{\"smoke\":true}"), &a.settings); err != nil {
-		t.Fatal(err)
-	}
-	if got := a.settings.progressEffect(); got != progressSmoke {
-		t.Fatalf("old smoke setting selects %q, want %q", got, progressSmoke)
-	}
 	a.settings.path = filepath.Join(t.TempDir(), "settings.json")
 	tt := ui.NewTester(a.settingsView, 560, 2000)
 	tt.Frame()
 	for _, choice := range []struct{ label, effect string }{
 		{"波浪", progressSquiggly},
-		{"标准", progressStandard},
-		{"烟雾", progressSmoke},
-		{"波浪", progressSquiggly},
+		{"标准", progressGlass},
 	} {
-		if err := tt.Click("选择进度条特效"); err != nil {
+		if err := tt.Click("选择进度条样式"); err != nil {
 			t.Fatal(err)
 		}
 		if err := tt.Click(choice.label); err != nil {
@@ -298,38 +308,32 @@ func TestProgressEffectSettings(t *testing.T) {
 		if got := restored.progressEffect(); got != choice.effect {
 			t.Fatalf("after choosing %q, restored effect = %q, want %q", choice.label, got, choice.effect)
 		}
-		if restored.Smoke != (choice.effect == progressSmoke) {
-			t.Fatalf("after choosing %q, saved smoke compatibility = %t", choice.label, restored.Smoke)
-		}
 	}
 }
 
-// The backdrop menu migrates legacy Fog and saves both fields for every selection.
+// The backdrop switch defaults off, saves the flow choice across launches, and
+// loads the removed fog backdrop and legacy Fog switch as flow.
 func TestSettingsBackdropStyle(t *testing.T) {
 	a := newTestApp()
 	a.settings = defaultSettings()
-	if got := a.settings.backdropStyle(); got != backdropFrosted {
-		t.Fatalf("default backdrop = %q, want %q", got, backdropFrosted)
+	if got := a.settings.backdropStyle(); got != backdropStill {
+		t.Fatalf("default backdrop = %q, want %q", got, backdropStill)
 	}
-	for _, saved := range []string{`{"fog":true}`, `{"fog":true,"backdropStyle":"unknown"}`} {
+	for _, saved := range []string{`{"fog":true}`, `{"fog":true,"backdropStyle":"unknown"}`, `{"backdropStyle":"fog"}`} {
 		var legacy settings
 		if err := json.Unmarshal([]byte(saved), &legacy); err != nil {
 			t.Fatal(err)
 		}
-		if got := legacy.backdropStyle(); got != backdropFog {
-			t.Fatalf("%s resolved to %q, want %q", saved, got, backdropFog)
+		if got := legacy.backdropStyle(); got != backdropFlow {
+			t.Fatalf("%s resolved to %q, want %q", saved, got, backdropFlow)
 		}
 	}
 	a.settings.Fog = true
 	a.settings.path = filepath.Join(t.TempDir(), "settings.json")
 	tt := ui.NewTester(a.settingsView, 900, 2000)
-	for _, choice := range []struct{ label, style string }{
-		{"流光", backdropFlow}, {"烟雾", backdropFog}, {"关闭", backdropFrosted},
-	} {
-		if err := tt.Click("选择动态背景"); err != nil {
-			t.Fatal(err)
-		}
-		if err := tt.Click(choice.label); err != nil {
+	tt.Frame()
+	for _, style := range []string{backdropStill, backdropFlow} {
+		if err := tt.Click("切换播放页动态背景"); err != nil {
 			t.Fatal(err)
 		}
 		tt.Frame()
@@ -342,8 +346,8 @@ func TestSettingsBackdropStyle(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, s := range []settings{a.settings, restored} {
-			if s.BackdropStyle != choice.style || s.Fog != (choice.style == backdropFog) {
-				t.Fatalf("after choosing %q, style = %q, fog = %t", choice.label, s.BackdropStyle, s.Fog)
+			if s.BackdropStyle != style || s.Fog {
+				t.Fatalf("after toggling, style = %q, fog = %t, want %q", s.BackdropStyle, s.Fog, style)
 			}
 		}
 	}
