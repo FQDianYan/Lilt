@@ -278,13 +278,7 @@ func (a *app) mobileSettings() {
 				mobileSettingRow(p, "同步播放记录到 QQ 音乐", func() {
 					report := ui.NewSignal(cfg.reportPlayHistory())
 					ui.SwitchBase(report).Label("切换同步播放记录到 QQ 音乐").Style(s.Width(48), s.Height(48), s.Align(s.Center), s.Justify(s.Center)).OnChange(func() {
-						v := report.Peek()
-						cfg.ReportPlayHistory = &v
-						if v {
-							a.notePlayHistory()
-						} else {
-							a.resetPlayHistory()
-						}
+						a.setPlayHistorySync(report.Peek())
 						save()
 					}).Children(func() {
 						ui.Row().Style(s.Width(48), s.Height(28), s.Padding(2), s.Radius(14), s.Background(radixSage(p.dark, 8)), s.When(report, s.Background(radixGreen(p.dark, 9))), ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: 150 * time.Millisecond}, Colors: true})).Children(func() {
@@ -435,10 +429,10 @@ func mobileUpdateSubtitle(a *app) string {
 	case updateAvailable:
 		return "发现新版本，点击查看更新内容"
 	case updateDownloading:
-		if a.update.total > 0 {
+		if a.update.total > 0 && a.update.downloaded > 0 {
 			return "正在下载 " + mobileUpdateProgressText(a.update.downloaded, a.update.total, a.update.progress)
 		}
-		return "正在下载安装包…"
+		return "正在连接下载…"
 	case updateInstalling:
 		return "正在准备安装更新…"
 	case updateReady:
@@ -463,10 +457,10 @@ func mobileUpdateAction(a *app) string {
 	case updateAvailable:
 		return "查看"
 	case updateDownloading:
-		if a.update.total > 0 {
+		if a.update.total > 0 && a.update.downloaded > 0 {
 			return fmt.Sprintf("%d%%", min(99, int(a.update.progress*100+0.5)))
 		}
-		return "下载中"
+		return "连接中"
 	case updateInstalling:
 		return "准备中"
 	case updateReady:

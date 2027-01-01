@@ -517,12 +517,22 @@ func (n *notch) expanded(tr *qqmusic.Track, open, left, housingHeight func() flo
 			n.levels(tr, 26, func() float32 { return 22 }, 5)
 		})
 		ui.Row().Style(style.Gap(10), style.Align(style.Center)).Children(func() {
-			ui.Text(func() string { return clock(position.Get()) }).Style(style.FontSize(10.5), style.FontFeatures("tnum"),
-				style.TextColor(white.Alpha(0.5)), style.Width(30))
-			a.scrubber(&n.scrub, white.Alpha(0.18), white.Alpha(0.9), 14).Style(style.Grow(1))
+			shown := ui.NewSignal(position.Peek())
+			previewing := ui.NewSignal(false)
+			ui.Text(func() string { return clock(shown.Get()) }).Style(style.FontSize(10.5), style.FontFeatures("tnum"),
+				style.TextColor(func() style.Color {
+					if previewing.Get() {
+						return white.Alpha(0.9)
+					}
+					return white.Alpha(0.5)
+				}), style.Width(30))
+			bar, preview, isPreview := a.scrubberWithClock(&n.scrub, white.Alpha(0.18), white.Alpha(0.9), 14, position)
+			bar.Style(style.Grow(1))
+			ui.Watch(preview, func(now, _ time.Duration) { shown.Set(now) })
+			ui.Watch(isPreview, func(on, _ bool) { previewing.Set(on) })
 			ui.Text(func() string {
 				n.observeView()
-				return "-" + clock(pl.Duration()-position.Get())
+				return clock(pl.Duration())
 			}).Style(style.FontSize(10.5), style.FontFeatures("tnum"), style.TextColor(white.Alpha(0.5)), style.Width(34), style.TextAlign(style.End))
 		})
 		ui.Box().Style(style.Margin(-6, 0, 0, 0)).Children(func() { a.transport(white, white.Alpha(0.4), white, 20) })
@@ -590,7 +600,8 @@ func (a *app) syncWindows() {
 	sig := playerSig{id, pl.Playing(), pl.Loading(), pl.Shuffle(), pl.Repeat(), a.volume, a.nowPlaying, pl.Err()}
 	if sig != a.sig {
 		a.sig = sig
-		a.redraw()
+		// The view change has already been published by the caller.
+		a.invalidateWindows()
 		if sig.playing && !sig.loading && a.notch != nil {
 			a.notch.greet()
 		}

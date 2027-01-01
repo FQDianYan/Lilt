@@ -245,6 +245,9 @@ func (a *app) switchRoot(r route) {
 		a.mobileSuggestReset()
 	}
 	if len(a.history) == 0 && a.route == r {
+		if r.page == pageRecent {
+			a.refreshRecent()
+		}
 		a.refreshView()
 		return
 	}
@@ -307,6 +310,8 @@ func (a *app) show(r route) {
 // load loads what the page of r shows, unless it has.
 func (a *app) load(r route) {
 	switch r.page {
+	case pageRecent:
+		a.refreshRecent()
 	case pageHome, pageDaily:
 		a.freshenHome()
 	case pagePlaylist:
@@ -337,6 +342,8 @@ func (a *app) load(r route) {
 		}
 	case pageSquare:
 		a.loadSquare()
+	case pageFM:
+		a.loadFMScenes()
 	}
 }
 
@@ -766,7 +773,7 @@ func (a *app) content() {
 		return np.progress.Get() >= 1 && np.shift.Get() == 0 && !np.held.Get()
 	})
 	ui.DynamicOn(func() contentKey {
-		rev := a.viewRevision()
+		rev := a.pageRevision()
 		size := c.Size().Get()
 		reduceMotion := c.Preferences().ReduceMotion
 		if a.npOpenTarget() && !pulled.Get() && haveShown &&
