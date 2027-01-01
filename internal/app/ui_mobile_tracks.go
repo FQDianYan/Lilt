@@ -539,6 +539,9 @@ func (a *app) mobileClearConfirmContent(open *ui.Signal[bool], target mobileClea
 	case mobileClearRecent:
 		count = len(a.recent)
 		title, subtitle = "清空最近播放", fmt.Sprintf("将移除 %d 首歌曲的播放记录", count)
+		if a.recentSync.enabled {
+			subtitle = clearCloudRecentMessage
+		}
 		clear = a.clearRecent
 	default:
 		return
@@ -710,6 +713,10 @@ func (a *app) mobilePlaylistSheet() {
 		a.mobileSheetHeader(pl.Cover(), pl.Name, fmt.Sprintf("%d 首", count))
 		ui.Column().Style(s.Width(s.Fill), s.Overflow(s.Scroll), s.Shrink(1), s.MinHeight(0)).Children(func() {
 			if target.mine {
+				a.mobileSheetAction(iconEdit, "编辑歌单", false, func() {
+					open.Set(false)
+					a.startEditPlaylist(pl)
+				})
 				a.mobileSheetAction(iconEdit, "重命名", false, func() {
 					open.Set(false)
 					a.startRename(pl)

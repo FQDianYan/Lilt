@@ -182,7 +182,7 @@ func TestRecommendationProvenanceStaysOutOfSharedCatalog(t *testing.T) {
 	for _, tc := range []struct {
 		daily bool
 		read  func() ([]Track, error)
-	}{{true, DailySongs}, {false, func() ([]Track, error) { return PersonalFM(FMDefault) }}} {
+	}{{true, DailySongs}, {false, func() ([]Track, error) { return PersonalFM(FMDefault, false) }}} {
 		tracks, err := tc.read()
 		if err != nil || len(tracks) != 1 || tracks[0].RecommendationAccount != 10001 || tracks[0].FromDailyRecommendations != tc.daily {
 			t.Fatalf("tracks=%+v err=%v", tracks, err)

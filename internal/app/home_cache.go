@@ -203,6 +203,7 @@ func (a *app) applyHomeSnapshot(gen int, profile *qqmusic.Profile, catalog playe
 		a.clearSongShelves()
 	}
 	a.homeAccount = profile
+	a.selectRecentAccount()
 	a.homeCache = homeCacheState{hydrated: true, uid: uid}
 	state := &a.homeCache
 	if len(catalog.Featured) > 0 {
@@ -511,6 +512,7 @@ func (a *app) discardHomePreview() {
 	a.homeAccount = nil
 	a.profile = nil
 	a.profileVerified = false
+	a.selectRecentAccount()
 	a.homeCache = homeCacheState{}
 	a.resetMobileRefresh()
 	a.daily = nil

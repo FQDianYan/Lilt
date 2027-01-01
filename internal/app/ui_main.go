@@ -119,6 +119,7 @@ func (a *app) mainView() {
 		a.loginDialog()
 		a.signOutDialog()
 		a.playlistNameDialog()
+		a.playlistEditorDialog()
 		a.deletePlaylistDialog()
 		a.batchConfirmDialog()
 	})
@@ -161,7 +162,7 @@ func (a *app) shortcuts() {
 		}
 	})
 	ui.Shortcut(ui.Cmd, ui.KeyA, guard(func() {
-		if !a.login.open && !a.signOutOpen && !a.naming.open && !a.deleting.open &&
+		if !a.login.open && !a.signOutOpen && !a.naming.open && !a.playlistEditor.open && !a.deleting.open &&
 			!a.selectionConfirmOpen() && !a.nowPlaying && !a.queueOpen &&
 			!a.searchBox.Focused() && !a.settingsPane.FocusWithin() &&
 			!a.lyricsSizeOpen && !a.lyricsSizeTrigger.Focused() &&
@@ -244,6 +245,9 @@ func (a *app) switchRoot(r route) {
 		a.mobileSuggestReset()
 	}
 	if len(a.history) == 0 && a.route == r {
+		if r.page == pageRecent {
+			a.refreshRecent()
+		}
 		a.refreshView()
 		return
 	}
@@ -306,6 +310,8 @@ func (a *app) show(r route) {
 // load loads what the page of r shows, unless it has.
 func (a *app) load(r route) {
 	switch r.page {
+	case pageRecent:
+		a.refreshRecent()
 	case pageHome, pageDaily:
 		a.freshenHome()
 		if r.page == pageDaily {
@@ -339,6 +345,8 @@ func (a *app) load(r route) {
 		}
 	case pageSquare:
 		a.loadSquare()
+	case pageFM:
+		a.loadFMScenes()
 	}
 }
 
@@ -768,7 +776,7 @@ func (a *app) content() {
 		return np.progress.Get() >= 1 && np.shift.Get() == 0 && !np.held.Get()
 	})
 	ui.DynamicOn(func() contentKey {
-		rev := a.viewRevision()
+		rev := a.pageRevision()
 		size := c.Size().Get()
 		reduceMotion := c.Preferences().ReduceMotion
 		if a.npOpenTarget() && !pulled.Get() && haveShown &&

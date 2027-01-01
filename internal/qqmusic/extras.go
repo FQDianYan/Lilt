@@ -46,15 +46,8 @@ type Comments struct {
 	More        bool
 }
 
-const (
-	FMDefault  = "DEFAULT"
-	FMFamiliar = "FAMILIAR"
-	FMExplore  = "EXPLORE"
-)
-
 // QQ does not expose these NetEase contracts. The QQ UI omits their entries.
 func HeartMode(int64, int64, int64) ([]Track, error)         { return nil, ErrUnsupported }
-func LikeComment(string, int64, bool) error                  { return ErrUnsupported }
 func RecentPlays(int) ([]Play, error)                        { return nil, ErrUnsupported }
 func FollowArtist(int64, bool) error                         { return ErrUnsupported }
 func FollowedArtists() ([]ArtistProfile, error)              { return nil, ErrUnsupported }

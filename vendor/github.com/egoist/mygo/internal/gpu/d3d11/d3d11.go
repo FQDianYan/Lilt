@@ -116,7 +116,6 @@ const (
 	factoryMakeWindowAssoc     = 8
 	factoryCreateSwapChainHwnd = 15
 	factoryCreateSwapChainComp = 24 // CreateSwapChainForComposition
-	scPresent                  = 8
 	scPresent1                 = 22 // IDXGISwapChain1
 	scSetBackgroundColor       = 25 // IDXGISwapChain1
 	scGetBuffer                = 9
@@ -282,6 +281,7 @@ type swapChainDesc1 struct {
 }
 
 type texture struct {
+	bgra     bool // uploaded directly from a video plane
 	tex, srv uintptr
 	rtv      uintptr // of a texture drawn into
 	// chroma is the texture of the chroma of a frame of video in NV12,
@@ -502,6 +502,13 @@ const (
 
 // noPartial draws every frame whole, for measurements that compare.
 var noPartial = os.Getenv("MYGO_PARTIAL") == "0"
+
+// partialDisabled reports whether MYGO_PARTIAL=0 disabled partial redraws,
+// either at process start or at runtime (for example via os.Setenv in main
+// before App.Run).
+func partialDisabled() bool {
+	return noPartial || os.Getenv("MYGO_PARTIAL") == "0"
+}
 
 // New creates a renderer drawing into the window hwnd, on the GPU or, when
 // there is none, with Windows' software rasterizer (WARP). Its frames are
@@ -994,12 +1001,16 @@ func (r *Renderer) imageView(img *scene.Image) uintptr {
 		}
 		return 0
 	}
+	if s := img.Surface; s != nil && s.Native == 0 && s.Format == scene.SurfaceBGRA && s.Planes[0].Pix != nil &&
+		img.W <= r.maxTexture && img.H <= r.maxTexture {
+		return r.bgraView(img, s.Planes[0])
+	}
 	if s := img.Surface; s != nil && (s.Native != 0 || s.Format == scene.SurfaceNV12 &&
 		s.Planes[1].Pix != nil && img.W <= r.maxTexture && img.H <= r.maxTexture) {
 		return r.surfaceView(img, s)
 	}
 	t := r.images[img.ID()]
-	if t != nil && t.chroma != nil {
+	if t != nil && (t.chroma != nil || t.bgra) {
 		// It showed a frame of video in planes, and no longer does.
 		freeTexture(t)
 		delete(r.images, img.ID())
@@ -1430,7 +1441,12 @@ func (r *Renderer) drawBuilt(s *scene.Scene, b *gpu.Builder, rtv uintptr, part *
 	mask, scissor := ^uintptr(0), gpu.Scissor{} // what no batch has, to bind the first's
 	for i := range b.Batches {
 		bt := &b.Batches[i]
-		if bt.Count == 0 || !meets(b.Within(i, bt.Scissor), areas) {
+		within := bt.Scissor
+		if part != nil {
+			// Where its instances draw (gpu.Builder.BoundBatches).
+			within = b.Within(i, within)
+		}
+		if bt.Count == 0 || !meets(within, areas) {
 			continue
 		}
 		wantVS, want, wantBlend := r.pipeline(bt)
@@ -1476,7 +1492,7 @@ func (r *Renderer) drawBuilt(s *scene.Scene, b *gpu.Builder, rtv uintptr, part *
 		// Drawn once in each rectangle of the part it meets, which are
 		// apart from each other.
 		for _, a := range areas {
-			sc := bt.Scissor.Intersect(a) // a D3D11_RECT
+			sc := within.Intersect(a) // a D3D11_RECT
 			if sc.Empty() {
 				continue
 			}
@@ -2201,13 +2217,19 @@ var resizeBuffersCall = func(swapChain, n, w, h, flags uintptr) uintptr {
 	return call(swapChain, scResizeBuffers, n, w, h, 0, flags)
 }
 
-// presentCall calls Present, or Present1 with params when the frame drew
-// in part; tests replace it.
+// fullPresentParams is an empty DXGI_PRESENT_PARAMETERS, which presents the
+// whole frame through Present1 so the swap chain never alternates between
+// Present and Present1 (overlay hooks such as GamePP and RTSS detour both
+// and thrash when an app switches between them).
+var fullPresentParams presentParameters
+
+// presentCall calls IDXGISwapChain1::Present1, with params when the frame
+// drew in part or fullPresentParams when it drew whole; tests replace it.
 var presentCall = func(swapChain, sync, flags uintptr, params *presentParameters) uintptr {
-	if params != nil {
-		return call(swapChain, scPresent1, sync, flags, uintptr(unsafe.Pointer(params)))
+	if params == nil {
+		params = &fullPresentParams
 	}
-	return call(swapChain, scPresent, sync, flags)
+	return call(swapChain, scPresent1, sync, flags, uintptr(unsafe.Pointer(params)))
 }
 
 // FrameInfo describes the last frame for MYGO_FRAME_STATS.
@@ -2371,13 +2393,13 @@ func (r *Renderer) SetOccluded(on bool) {
 // since, which no frame can draw again. Frames of video in planes have no
 // source.
 func (t *texture) collected() bool {
-	return t.chroma == nil && t.source.Value() == nil
+	return !t.bgra && t.chroma == nil && t.source.Value() == nil
 }
 
 // restorable reports whether t is an RGBA image texture whose CPU pixels or
 // restore hook can re-upload it if needed again.
 func (t *texture) restorable() bool {
-	if t.chroma != nil {
+	if t.bgra || t.chroma != nil {
 		return false
 	}
 	img := t.source.Value()

@@ -1,0 +1,127 @@
+diff --git a/internal/linux/layer.go b/internal/linux/layer.go
+index 12836c3..c88e6d4 100644
+--- a/internal/linux/layer.go
++++ b/internal/linux/layer.go
+@@ -254,11 +254,12 @@ func (w *window) layerPressed() {
+ // there, with margins from that output's top and left edges.
+ func (w *window) placeLayer(x, y int) {
+ 	m := monitorAt(x, y)
+-	var g gdkRectangle
+-	if m != 0 {
+-		gdkMonitorGetGeometry(m, &g)
+-		gtkLayerSetMonitor(w.win, m)
++	if m == 0 {
++		return
+ 	}
++	var g gdkRectangle
++	gdkMonitorGetGeometry(m, &g)
++	gtkLayerSetMonitor(w.win, m)
+ 	gtkLayerSetAnchor(w.win, edgeTop, true)
+ 	gtkLayerSetAnchor(w.win, edgeLeft, true)
+ 	gtkLayerSetMargin(w.win, edgeTop, int32(y)-g.Y)
+@@ -393,6 +394,16 @@ func (w *window) applyLayerRect(r platform.Rect) {
+ 		return
+ 	}
+ 	now := w.layerBounds()
++	if m.edge < 0 && w.opts.Panel {
++		// Keep the whole panel on its output for both relative and local motion.
++		monitor := monitorAt(now.X, now.Y)
++		if monitor == 0 {
++			return
++		}
++		var bounds gdkRectangle
++		gdkMonitorGetGeometry(monitor, &bounds)
++		r = clampLayerDrag(r, bounds)
++	}
+ 	if r.X != now.X || r.Y != now.Y {
+ 		w.placeLayer(r.X, r.Y)
+ 		w.h.Moved() // Wayland tells no window where it is: the move does
+@@ -702,6 +713,12 @@ func (b *Backend) ensureRelPointer(device ptr) {
+ 	relPtrDevice = wp
+ }
+ 
++func clampLayerDrag(r platform.Rect, bounds gdkRectangle) platform.Rect {
++	r.X = max(int(bounds.X), min(int(bounds.X+bounds.Width)-r.Width, r.X))
++	r.Y = max(int(bounds.Y), min(int(bounds.Y+bounds.Height)-r.Height, r.Y))
++	return r
++}
++
+ // layerResize returns the bounds of a layer surface resized from an edge
+ // (a GdkWindowEdge) by dx, dy since the press, when it had the bounds
+ // start. The opposite edges stay where they were, and the edges it moves
+diff --git a/internal/linux/layer_geometry_test.go b/internal/linux/layer_geometry_test.go
+new file mode 100644
+index 0000000..60b29a1
+--- /dev/null
++++ b/internal/linux/layer_geometry_test.go
+@@ -0,0 +1,19 @@
++//go:build linux && !android && (amd64 || arm64 || loong64)
++
++package linux
++
++import (
++	"testing"
++
++	"github.com/egoist/mygo/internal/platform"
++)
++
++// TestLayerFractionalScaleBottomEdge checks that dragging reaches the bottom of a logical output.
++func TestLayerFractionalScaleBottomEdge(t *testing.T) {
++	logical := gdkRectangle{X: -1707, Y: 20, Width: 1707, Height: 1067}
++	panel := platform.Rect{X: -3000, Y: 3000, Width: 760, Height: 151}
++	got := clampLayerDrag(panel, logical)
++	if got.X != -1707 || got.Y+got.Height != 1087 {
++		t.Fatalf("wrong boundary on negative-origin output: %+v", got)
++	}
++}
+diff --git a/internal/linux/system.go b/internal/linux/system.go
+index 2b340c9..26f84da 100644
+--- a/internal/linux/system.go
++++ b/internal/linux/system.go
+@@ -22,6 +22,7 @@ import (
+ var (
+ 	cbThemeChanged    ptr
+ 	cbMonitorsChanged ptr
++	cbMonitorGeometry ptr
+ 	cbNotification    ptr
+ 	cbPowerSignal     ptr
+ 	cbNetworkChanged  ptr
+@@ -35,8 +36,10 @@ func initSystemCallbacks() {
+ 		}
+ 		theBackend.h.ThemeChanged()
+ 	})
++	cbMonitorGeometry = purego.NewCallback(func(monitor, pspec, data ptr) { theBackend.h.DisplaysChanged() })
+ 	// items-changed of the display's list of monitors.
+ 	cbMonitorsChanged = purego.NewCallback(func(list ptr, position, removed, added uint32, data ptr) {
++		watchMonitorGeometry(list, position, added)
+ 		theBackend.h.DisplaysChanged()
+ 	})
+ 	cbPortalSignal = purego.NewCallback(portalSignal)
+@@ -77,7 +80,9 @@ func initSystemCallbacks() {
+ 	connect(settings, "notify::gtk-overlay-scrolling", cbThemeChanged, 0) // Theme.Preferences
+ 	watchPortalSettings()
+ 	if d := gdkDisplayGetDefault(); d != 0 {
+-		connect(gdkDisplayGetMonitors(d), "items-changed", cbMonitorsChanged, 0)
++		monitors := gdkDisplayGetMonitors(d)
++		watchMonitorGeometry(monitors, 0, gListModelGetNItems(monitors))
++		connect(monitors, "items-changed", cbMonitorsChanged, 0)
+ 		// The pointing devices (Theme.Preferences).
+ 		if seat := gdkDisplayGetDefaultSeat(d); seat != 0 {
+ 			connect(seat, "device-added", cbThemeChanged, 0)
+@@ -86,6 +91,16 @@ func initSystemCallbacks() {
+ 	}
+ }
+ 
++// A scale or resolution change can update the geometry of an existing
++// monitor without adding or removing entries in GDK's monitor model.
++func watchMonitorGeometry(monitors ptr, start, count uint32) {
++	for i := start; i < start+count; i++ {
++		m := gListModelGetItem(monitors, i)
++		connect(m, "notify::geometry", cbMonitorGeometry, 0)
++		gObjectUnref(m)
++	}
++}
++
+ // Pixbuf helpers.
+ 
+ func pixbufFromPNG(png []byte) (ptr, error) {

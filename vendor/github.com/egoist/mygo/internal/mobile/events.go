@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"net/textproto"
 	"net/url"
 	"path"
 	"runtime"
@@ -263,6 +264,13 @@ func (b *Backend) handle(msg []byte) []byte {
 		var e wire.NotificationClickedEvent
 		e.Decode(&r)
 		b.h.NotificationClicked(e.NotificationID)
+	case wire.EventNotificationAction:
+		var e wire.NotificationActionEvent
+		e.Decode(&r)
+		b.h.NotificationAction(e.NotificationID, e.Action)
+		if e.Req != 0 {
+			b.call(&wire.NotificationActionDone{Req: e.Req}, nil)
+		}
 	default:
 		if !b.handleNavigation(op, &r) {
 			b.handleSurface(op, &r, &w)
@@ -320,9 +328,9 @@ func (b *Backend) schemeRequest(e *wire.SchemeRequestEvent) {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &schemeRequest{b: b, req: e.Req, cancel: cancel}
 	b.schemes[e.Req] = s
-	header := map[string][]string{}
+	header := textproto.MIMEHeader{}
 	for i := 0; i+1 < len(e.Header); i += 2 {
-		header[e.Header[i]] = append(header[e.Header[i]], e.Header[i+1])
+		header.Add(e.Header[i], e.Header[i+1])
 	}
 	var body io.ReadCloser
 	if e.HasBody {

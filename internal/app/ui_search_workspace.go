@@ -165,6 +165,10 @@ func (a *app) searchDesktopHeader() {
 }
 
 func (a *app) searchHistory() {
+	if a.mobile {
+		a.mobileSearchHistory()
+		return
+	}
 	p := a.pal
 	history := a.settings.SearchHistory
 	hot := a.hotSearches.items
@@ -216,11 +220,7 @@ func (a *app) searchHistory() {
 					})
 				}
 			})
-			bottom := float32(12)
-			if a.mobile {
-				bottom = a.mobileSearchHistoryBottom()
-			}
-			scroll := ui.ScrollView().Key(state).TrackScroll(state).ScrollbarStyle(bar).Style(s.Grow(1), s.MinHeight(0), s.Padding(0, bar.TrackWidth, bottom, 0))
+			scroll := ui.ScrollView().Key(state).TrackScroll(state).ScrollbarStyle(bar).Style(s.Grow(1), s.MinHeight(0), s.Padding(0, bar.TrackWidth, 12, 0))
 			allowHover := scrollHoverAllowed(scroll, state.Y)
 			glide := hoverGlide(scroll, quietHoverTint(p), 10, listHoverGlideDuration, 0, 0)
 			scroll.Children(func() {
@@ -236,9 +236,6 @@ func (a *app) searchHistory() {
 		})
 	}
 	padding := s.Padding(28, pagePad-12, playerBarHeight, pagePad-12)
-	if a.mobile {
-		padding = a.mobileSearchHistoryPadding()
-	}
 	ui.Row().Style(s.Grow(1), s.MinHeight(0), s.Align(s.Stretch), padding, s.Gap(30)).Children(func() {
 		if len(history) > 0 && (!tabs || !a.hotSearches.selected) {
 			panel(false)
@@ -320,9 +317,15 @@ func (a *app) overview(q string) {
 	local := a.searches[route{page: pageSearch, query: q, kind: searchMine}]
 	a.scrollPageRows(func(allow func() bool, glide *hoverGlideTarget) {
 		rows := func(tracks []qqmusic.Track, mine bool) {
-			cur := a.pl.Current()
-			for i, t := range tracks {
-				a.trackRowWithSource(tracks, i, 0, cur != nil && cur.ID == t.ID, true, ui.Current().Size().Peek().Width-sidebarWidth > 820, glide, allow, mine)
+			wide := ui.Current().Size().Peek().Width-sidebarWidth > 820
+			for i := range tracks {
+				ui.DynamicOn(func() bool {
+					a.viewRevision()
+					cur := a.pl.Current()
+					return cur != nil && cur.ID == tracks[i].ID
+				}, func(active bool) {
+					a.trackRowWithSource(tracks, i, 0, active, true, wide, glide, allow, mine)
+				})
 			}
 		}
 		hasMore := false

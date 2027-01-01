@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/plugins/glass"
@@ -419,7 +420,7 @@ func (a *app) nowPlayingBody(track func() *qqmusic.Track, selectedPane func() in
 					ui.Column().Style(mygostyle.Grow(1), mygostyle.Shrink(1), mygostyle.MinWidth(0), mygostyle.Gap(4)).Children(func() {
 						ui.DynamicOn(func() string { a.viewRevision(); return pl.Radio() }, func(radio string) {
 							if radio != "" {
-								a.radioChip(radio)
+								a.radioChip(radio, coverSize)
 							}
 						})
 						musicText(tr.Name).Style(mygostyle.FontSize(22), mygostyle.FontWeight(700), mygostyle.LetterSpacing(-0.3), mygostyle.SingleLine(true))
@@ -431,20 +432,25 @@ func (a *app) nowPlayingBody(track func() *qqmusic.Track, selectedPane func() in
 				})
 			})
 			// Borrow space from the track title's bottom margin to clear the quality badge.
-			a.npRise(a.scrubber(&a.npScrub, white.Alpha(0.18), white.Alpha(0.9), 16), 2).
+			bar, shown, previewing := a.scrubberWithClock(&a.npScrub, white.Alpha(0.18), white.Alpha(0.9), 16, position)
+			a.npRise(bar, 2).
 				Style(mygostyle.When(a.wavyProgress, mygostyle.Margin(-5, 0, 5, 0)))
 			a.npRise(ui.Row().Style(mygostyle.Height(16), mygostyle.Align(mygostyle.Center)), 2).Children(func() {
-				ui.Text(func() string { return clock(position.Get()) }).Style(mygostyle.FontSize(11), mygostyle.FontFeatures("tnum"), mygostyle.TextColor(white.Alpha(0.5)))
+				ui.Text(func() string { return clock(shown()) }).Style(mygostyle.FontSize(11), mygostyle.FontFeatures("tnum"), mygostyle.TextColor(func() mygostyle.Color {
+					if previewing() {
+						return white.Alpha(0.9)
+					}
+					return white.Alpha(0.5)
+				}))
 				ui.Spacer()
 				ui.DynamicOn(func() *qqmusic.Stream { a.viewRevision(); return pl.Stream() }, qualityBadge)
 				ui.Spacer()
 				ui.Text(func() string {
 					a.viewRevision()
-					pos := position.Get()
 					if pl.Loading() {
 						return "正在缓冲…"
 					}
-					return "-" + clock(pl.Duration()-pos)
+					return clock(pl.Duration())
 				}).Style(mygostyle.FontSize(11), mygostyle.FontFeatures("tnum"), mygostyle.TextColor(white.Alpha(0.5)))
 			})
 			a.npRise(ui.Box().Style(mygostyle.Margin(14, 0, 18, 0)), 3).Children(func() {
@@ -747,9 +753,22 @@ func (a *app) choosePane(i int) {
 	a.refreshView()
 }
 
-// radioChip says which radio plays, over the title: a click on it, or on
-// its cross, leaves the radio, playing on the song.
-func (a *app) radioChip(name string) {
+// npPill sits closer to the cover than a transient notification.
+func npPill() ui.Element {
+	c := ui.Current()
+	look := ui.NewMemo(func() toastStyle { return toastStyleFor(c.Theme(), true) })
+	return pillSurface(ui.Row(), pillRadius, look.Get).Style(
+		mygostyle.Shadow(mygostyle.BoxShadow{Y: 3, Blur: 10, Spread: -2, Color: radixBlack(4)}),
+	)
+}
+
+// radioChip says which radio plays, over the title. FM offers an inline mode
+// switcher beside its exit button; heart mode leaves on click.
+func (a *app) radioChip(name string, coverSize float32) {
+	if strings.HasPrefix(name, "fm:") {
+		a.fmNowPlayingChipBar(name, coverSize)
+		return
+	}
 	icon, exit := iconRadio, "退出电台"
 	if name == heartRadio {
 		icon, exit = iconHeartFill, "退出心动模式"
@@ -766,6 +785,85 @@ func (a *app) radioChip(name string) {
 		ui.Icon(iconX).Style(mygostyle.Width(11), mygostyle.Height(11), ui.LiveOpacity(cross))
 	})
 	chip.OnClick(a.action(a.exitRadio))
+}
+
+func (a *app) fmNowPlayingChipBar(name string, coverSize float32) {
+	open := ui.NewSignal(false)
+	ui.Watch(func() bool {
+		a.viewRevision()
+		return a.npOpenFlag()
+	}, func(shown, _ bool) {
+		if !shown {
+			open.Set(false)
+		}
+	})
+	npPill().Key("radio-chip-bar").Style(
+		mygostyle.Height(26), mygostyle.Align(mygostyle.Center),
+		mygostyle.AlignSelf(mygostyle.Start), mygostyle.Margin(0, 0, 6, 0),
+		mygostyle.Overflow(mygostyle.Clip),
+	).Children(func() {
+		sw := ui.ButtonBase().Key("radio-switch").Label("切换电台模式").Tooltip("切换电台模式").FocusRing(false).Style(
+			mygostyle.Height(26), mygostyle.Padding(0, 8, 0, 10), mygostyle.Gap(6),
+			mygostyle.Align(mygostyle.Center), mygostyle.Radius(999, 0, 0, 999),
+		)
+		buttonFeedback(sw, radixSage(true, 12), white, radixWhite(2), radixWhite(3), 0.98, false)
+		sw.Children(func() {
+			ui.Icon(iconRadio).Style(mygostyle.Width(12), mygostyle.Height(12), mygostyle.NoShrink(true))
+			ui.Text(func() string {
+				a.viewRevision()
+				if pending, ok := a.fmPendingScene(); ok {
+					return "调频中 · " + pending.Name
+				}
+				return radioLabel(name)
+			}).Style(mygostyle.FontSize(11.5), mygostyle.FontWeight(500), mygostyle.LetterSpacing(0.15),
+				mygostyle.SingleLine(true), mygostyle.MaxWidth(200), mygostyle.Ellipsis("…"))
+			ui.Icon(iconDown).Style(mygostyle.Width(10.5), mygostyle.Height(10.5), mygostyle.NoShrink(true), mygostyle.Rotate(func() float32 {
+				if open.Get() {
+					return 180
+				}
+				return 0
+			}), ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: 150 * time.Millisecond}, Pose: true}))
+		})
+		sw.OnClick(a.action(func() {
+			next := !open.Peek()
+			if next {
+				a.loadFMScenes()
+			}
+			open.Set(next)
+		}))
+
+		// Align with the chip. Its 36px top margin minus the popup gap
+		// leaves 28px below the cover. The wall has no cover above the chip.
+		const gap = 8
+		width, maxHeight, side := float32(328), float32(328), ui.SideBottom
+		if coverSize > 0 {
+			width = max(260, coverSize*0.9)
+			maxHeight = max(220, coverSize*0.85+36-gap)
+			side = ui.SideTop
+		}
+		ui.PopoverBase(sw, open, func(panel ui.Element) {
+			panel.Key("np-fm-popover").Style(mygostyle.Enter(mygostyle.Y(6), mygostyle.Scale(0.96), mygostyle.Opacity(0)), npPopoverMotion())
+			ui.Column().Style(
+				mygostyle.Width(width), mygostyle.MaxHeight(maxHeight), npGlassSurfaceAttrs(),
+				mygostyle.Exit(mygostyle.Y(4), mygostyle.Scale(0.97), mygostyle.Opacity(0)), npPopoverMotion(),
+			).Material(glass.Blur{Radius: 28}).Children(func() {
+				a.fmNowPlayingChoices(open)
+			})
+		}, ui.Placement{Side: side, Align: mygostyle.Start, Offset: gap})
+
+		ui.Box().Style(mygostyle.Width(1), mygostyle.Height(10), mygostyle.Background(radixWhite(4)))
+
+		exit := ui.ButtonBase().Key("radio-chip").Label("退出电台").Tooltip("退出电台").FocusRing(false).Style(
+			mygostyle.Width(28), mygostyle.Height(26), mygostyle.Padding(0, 2, 0, 0),
+			mygostyle.Align(mygostyle.Center), mygostyle.Justify(mygostyle.Center),
+			mygostyle.Radius(0, 999, 999, 0),
+		)
+		buttonFeedback(exit, radixWhite(9), white, radixWhite(2), radixWhite(3), 0.94, false)
+		exit.Children(func() {
+			ui.Icon(iconX).Style(mygostyle.Width(10.5), mygostyle.Height(10.5))
+		})
+		exit.OnClick(a.action(a.exitRadio))
+	})
 }
 
 // qualityBadge marks a lossless stream subtly so it blends with the cover backdrop.
@@ -799,7 +897,8 @@ func (a *app) stageBar(tr *qqmusic.Track, art *artwork) {
 	pl := a.pl
 	position := a.playbackPosition()
 	ui.Column().Style(mygostyle.Padding(0, stageBarPadX, stageBarPadY, stageBarPadX), mygostyle.Gap(stageBarGap)).Children(func() {
-		a.npRise(a.scrubber(&a.npScrub, white.Alpha(0.18), white.Alpha(0.9), stageScrubH), 2)
+		bar, shown, previewing := a.scrubberWithClock(&a.npScrub, white.Alpha(0.18), white.Alpha(0.9), stageScrubH, position)
+		a.npRise(bar, 2)
 		ui.Row().Style(mygostyle.Gap(14), mygostyle.Align(mygostyle.Center)).Children(func() {
 			ui.Row().Style(mygostyle.Grow(1), mygostyle.Basis(0), mygostyle.MinWidth(0), mygostyle.Gap(stageInfoGap), mygostyle.Align(mygostyle.Center)).Children(func() {
 				// Keep the title and the toast lined up while the cover loads.
@@ -822,8 +921,13 @@ func (a *app) stageBar(tr *qqmusic.Track, art *artwork) {
 			})
 			a.npRise(ui.Row(), 3).Children(func() { a.transport(white, white.Alpha(0.42), white, 22, mediaSurface) })
 			a.npRise(ui.Row().Style(mygostyle.Grow(1), mygostyle.Basis(0), mygostyle.MinWidth(0), mygostyle.Justify(mygostyle.End)), 4).Children(func() {
-				ui.Text(func() string { a.viewRevision(); return clock(position.Get()) + " / " + clock(pl.Duration()) }).
-					Style(mygostyle.FontSize(11.5), mygostyle.FontFeatures("tnum"), mygostyle.TextColor(white.Alpha(0.5)))
+				ui.Text(func() string { a.viewRevision(); return clock(shown()) + " / " + clock(pl.Duration()) }).
+					Style(mygostyle.FontSize(11.5), mygostyle.FontFeatures("tnum"), mygostyle.TextColor(func() mygostyle.Color {
+						if previewing() {
+							return white.Alpha(0.9)
+						}
+						return white.Alpha(0.5)
+					}))
 			})
 		})
 	})
@@ -986,7 +1090,8 @@ func (a *app) lyricsPaneIn(tr *qqmusic.Track, w, h float32, coverTop func() floa
 					size := float32(a.settings.lyricsFontSize())
 					return linesStyle{
 						font: a.originalLyricsFont(lang, font), translationFont: font, lang: lang,
-						size: size, translationSize: 17 * size / lyricsFontSizeDefault, weight: 800, lineHeight: 1.25,
+						size: size, translationSize: 17 * size / lyricsFontSizeDefault,
+						weight: 700, translationWeight: 500, lineHeight: 1.25,
 					}
 				}, nil, nil, browseActive)
 			})
@@ -1025,7 +1130,7 @@ func (a *app) lyricScrollerIn(tr *qqmusic.Track, key string, topPad func() float
 const lyricsReadingAnchor = 0.44
 
 func lyricRowPadding(size float32) float32 {
-	return max(6, size*0.25)
+	return max(6, size/3)
 }
 
 func lyricColumnGap(mobile bool) float32 {
@@ -1038,8 +1143,23 @@ func lyricColumnGap(mobile bool) float32 {
 type linesStyle struct {
 	font, translationFont, lang string
 	size, translationSize       float32
-	weight                      int
+	weight, translationWeight   int
 	lineHeight                  float32
+}
+
+func (a *app) lyricLetterSpacing(text, lang string) float32 {
+	if a.mobile {
+		return mobileLyricLetterSpacing
+	}
+	for _, r := range text {
+		if unicode.In(r, unicode.Han, unicode.Hiragana, unicode.Katakana) {
+			if lang == "ja" {
+				return 0.2
+			}
+			return 0.3
+		}
+	}
+	return 0
 }
 
 // lyricLineOpacity differentiates sung context (dimmer) from upcoming lyrics
@@ -1169,6 +1289,11 @@ func (a *app) timedLinesWithBrowse(scroll ui.Element, lines []lyrics.Line, appea
 	originalLang := layout.Peek().lang
 	hasTranslation := slices.ContainsFunc(lines, func(l lyrics.Line) bool { return l.Translation != "" })
 	columnGap := lyricColumnGap(a.mobile)
+	// Keep the active line at its measured size so highlighting never changes wrapping.
+	inactiveScale := float32(1 / 1.05)
+	if a.mobile {
+		inactiveScale = mobileInactiveLyricScale
+	}
 	scroll.Children(func() {
 		ui.Column().Style(mygostyle.Gap(columnGap)).Children(func() {
 			for i, l := range lines {
@@ -1200,14 +1325,15 @@ func (a *app) timedLinesWithBrowse(scroll ui.Element, lines []lyrics.Line, appea
 						return lyricLineOpacity(i, current.Get())
 					}
 				}, ui.Animation{Duration: 380 * time.Millisecond, NonMotion: true})
-				scale := ui.Spring(func() float32 { return 0.93 + 0.07*b2f(on()) },
+				scale := ui.Spring(func() float32 { return lerp(inactiveScale, 1, b2f(on())) },
 					ui.SpringOptions{Duration: 520 * time.Millisecond, Bounce: 0.08})
 				line.Style(mygostyle.Origin(0, 0.5), mygostyle.Scale(scale.Get), ui.LiveOpacity(fade))
 				line.Children(func() {
+					spacing := a.lyricLetterSpacing(l.Text, originalLang)
 					format := mygostyle.Dynamic(func() mygostyle.Attr {
 						st := layout.Get()
 						return mygostyle.Of(mygostyle.Font(st.font), mygostyle.FontSize(st.size), mygostyle.FontWeight(mygostyle.Weight(st.weight)),
-							mygostyle.LineHeight(st.lineHeight), mygostyle.LetterSpacing(-0.4))
+							mygostyle.LineHeight(st.lineHeight), mygostyle.LetterSpacing(spacing))
 					})
 					if l.Timed && len(l.Words) > 0 {
 						var textBuf strings.Builder
@@ -1235,8 +1361,9 @@ func (a *app) timedLinesWithBrowse(scroll ui.Element, lines []lyrics.Line, appea
 					if l.Translation != "" {
 						ui.Text(l.Translation).Style(mygostyle.Dynamic(func() mygostyle.Attr {
 							st := layout.Get()
-							return mygostyle.Of(mygostyle.Font(st.translationFont), mygostyle.FontSize(st.translationSize))
-						}), mygostyle.FontWeight(600), mygostyle.TextColor(white.Alpha(0.7)))
+							return mygostyle.Of(mygostyle.Font(st.translationFont), mygostyle.FontSize(st.translationSize),
+								mygostyle.FontWeight(mygostyle.Weight(st.translationWeight)))
+						}), mygostyle.TextColor(white.Alpha(0.7)))
 					}
 				})
 				line.OnClick(func() {
@@ -1340,58 +1467,19 @@ func lyricsFollowButton(up func() bool, frameSize ui.Reader[ui.Size]) ui.Element
 		}),
 		mygostyle.Justify(mygostyle.Center), mygostyle.Enter(in), mygostyle.Exit(in), enterExit).PassThrough(true).
 		Children(func() {
-			hover, pressed := ui.NewSignal(false), ui.NewSignal(false)
-			hot := func() bool { return hover.Get() || b.FocusVisible() }
-			b = ui.ButtonBase().Style(mygostyle.Height(32), mygostyle.Padding(0, 14, 0, 12), mygostyle.Gap(5), mygostyle.Radius(999),
-				mygostyle.Align(mygostyle.Center),
-				mygostyle.TextColor(func() mygostyle.Color {
-					if pressed.Get() || hot() {
-						return white
-					}
-					return white.Alpha(0.92)
-				}),
-				mygostyle.Pressed(mygostyle.Scale(0.96)),
-				mygostyle.Shadow(mygostyle.BoxShadow{Y: 6, Blur: 18, Spread: -4, Color: radixInk.Alpha(0.18)}),
-				ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: 140 * time.Millisecond}, Colors: true, Pose: true})).FocusRing(false).
-				Label(label).Tooltip(label).Material(glass.Blur{Radius: 28})
-			b.OnHover(hover.Set).OnPress(pressed.Set)
-			topSheen := ui.AnimateColorTo(func() mygostyle.Color {
-				if pressed.Get() {
-					return white.Alpha(0.26)
-				}
-				if hot() {
-					return white.Alpha(0.22)
-				}
-				return white.Alpha(0.18)
-			}, ui.Animation{Duration: 140 * time.Millisecond})
-			botSheen := ui.AnimateColorTo(func() mygostyle.Color {
-				if pressed.Get() {
-					return white.Alpha(0.18)
-				}
-				if hot() {
-					return white.Alpha(0.14)
-				}
-				return white.Alpha(0.10)
-			}, ui.Animation{Duration: 140 * time.Millisecond})
-			rimColor := ui.AnimateColorTo(func() mygostyle.Color {
-				if pressed.Get() || hot() {
-					return white.Alpha(0.26)
-				}
-				return white.Alpha(0.16)
-			}, ui.Animation{Duration: 140 * time.Millisecond})
-			ui.Effect(func() { topSheen.Get(); botSheen.Get(); rimColor.Get(); b.Repaint() })
-			b.Draw(func(p *ui.Painter, r ui.Rect) {
-				radius := r.H / 2
-				p.FillGradient(r, ui.LinearGradient{Angle: 180, Stops: []ui.GradientStop{
-					{Color: topSheen.Peek(), At: 0},
-					{Color: botSheen.Peek(), At: 1},
-				}}, radius)
-				p.Border(r, rimColor.Peek(), 0.5, radius)
-			})
-			b.Children(func() {
-				turn := ui.AnimateTo(func() float32 { return b2f(up()) * 180 }, ui.Snappy)
-				ui.Icon(iconArrowDown).Style(mygostyle.Width(13), mygostyle.Height(13), mygostyle.TextColor(white.Alpha(0.86)), mygostyle.Rotate(turn.Get))
-				ui.Text("回到当前").Style(mygostyle.FontSize(12.5), mygostyle.FontWeight(550), mygostyle.LetterSpacing(0.2), mygostyle.SingleLine(true))
+			npPill().Children(func() {
+				hot := mygostyle.Of(mygostyle.Background(radixWhite(2)), mygostyle.TextColor(white))
+				b = ui.ButtonBase().Style(mygostyle.Radius(pillRadius), mygostyle.Height(32), mygostyle.Padding(0, 14, 0, 12),
+					mygostyle.Gap(6), mygostyle.Align(mygostyle.Center),
+					mygostyle.Hover(hot), mygostyle.FocusVisible(hot),
+					mygostyle.Pressed(mygostyle.Background(radixWhite(3)), mygostyle.Scale(0.96)),
+					ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: 140 * time.Millisecond}, Colors: true, Pose: true})).FocusRing(false).
+					Label(label).Tooltip(label)
+				b.Children(func() {
+					turn := ui.AnimateTo(func() float32 { return b2f(up()) * 180 }, ui.Snappy)
+					ui.Icon(iconArrowDown).Style(mygostyle.Width(13), mygostyle.Height(13), mygostyle.TextColor(white.Alpha(0.86)), mygostyle.Rotate(turn.Get))
+					ui.Text("回到当前").Style(mygostyle.FontSize(12.5), mygostyle.FontWeight(500), mygostyle.LetterSpacing(0.2), mygostyle.SingleLine(true))
+				})
 			})
 		})
 	return b

@@ -512,6 +512,7 @@ func (a *app) signedIn(prof *qqmusic.Profile) {
 	samePreview := prof != nil && !a.profileVerified && a.homeAccount != nil && a.homeAccount.UserID == prof.UserID
 	a.accountRestore = accountRestoreState{gen: a.accountRestore.gen + 1}
 	if sameVerified {
+		a.refreshRecent()
 		a.profile, a.homeAccount, a.profileVerified = prof, prof, true
 		a.loadDailyDislikes()
 		a.restoreSession()
@@ -540,6 +541,14 @@ func (a *app) signedIn(prof *qqmusic.Profile) {
 	a.dislikes = nil
 	a.dailyDislikes = nil
 	a.loadDailyDislikes()
+	a.selectRecentAccount()
+	a.refreshRecent()
+	if !samePreview {
+		a.resetPlayHistory()
+	}
+	if prof != nil {
+		a.notePlayHistory()
+	}
 	// Playback picks up where it was left, once the session that lets
 	// the listener play their songs is back.
 	a.restoreSession()
@@ -548,7 +557,9 @@ func (a *app) signedIn(prof *qqmusic.Profile) {
 	}
 	a.mine, a.saved, a.liked = nil, nil, nil
 	a.likeGen = nil
+	a.resetCommentsForAccountChange()
 	a.playlistFavs = nil
+	a.closePlaylistEditor()
 	a.likedAlbums = nil
 	a.likedScroll = likedScrollState{}
 	// What the listener may play, and follows, changed: load the pages
@@ -560,6 +571,8 @@ func (a *app) signedIn(prof *qqmusic.Profile) {
 	a.purchasedScroll = [2]listScrollState{}
 	a.searches = map[route]*searchData{}
 	a.square = squareState{gen: a.square.gen + 1}
+	a.fmScenes, a.fmLoading, a.fmSheetOpen = nil, false, false
+	a.pendingRadio = nil
 	if samePreview {
 		if a.route.page != pageHome && a.route.page != pageDaily {
 			a.load(a.route)
@@ -1841,6 +1854,9 @@ func (a *app) myPlaylists(title string, lists []qqmusic.Playlist, mine bool, col
 			})
 			if mine && pl.SpecialType != 5 {
 				b.ContextMenu(func(m *ui.Menu) {
+					m.Item("编辑歌单…").OnClick(a.action(func() {
+						a.startEditPlaylist(pl)
+					}))
 					m.Item("重命名…").OnClick(a.action(func() {
 						a.startRename(pl)
 					}))

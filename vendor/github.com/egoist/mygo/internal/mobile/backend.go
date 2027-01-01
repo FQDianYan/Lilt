@@ -43,9 +43,10 @@ type Backend struct {
 
 	t *transport
 	h platform.AppHandler
-	// keepRunning counts the holds of Power.KeepRunning, main thread only.
-	keepRunning int
-	mainID      atomic.Uint64 // set by Init, read from any goroutine
+	// keepRunning and keepAwake count the holds of Power.KeepRunning and
+	// Power.KeepAwake, main thread only.
+	keepRunning, keepAwake int
+	mainID                 atomic.Uint64 // set by Init, read from any goroutine
 
 	// notify wakes the event loop: for events, Signal or Wake.
 	notify   chan struct{}
@@ -449,8 +450,15 @@ func (b *Backend) ShowNotification(n *platform.Notification, done func(error)) {
 		e.Decode(&r)
 		done(errorOf(e.Error))
 	})
-	b.call(&wire.Notify{Req: req, NotificationID: n.ID, Title: n.Title, Subtitle: n.Subtitle, Body: n.Body,
-		Group: n.Group, Silent: n.Silent, Level: int(n.Level)}, nil)
+	m := &wire.Notify{Req: req, NotificationID: n.ID, Title: n.Title, Subtitle: n.Subtitle, Body: n.Body,
+		Group: n.Group, Silent: n.Silent, Level: int(n.Level)}
+	for _, a := range n.Actions {
+		m.ActionIDs = append(m.ActionIDs, a.ID)
+		m.ActionTitles = append(m.ActionTitles, a.Title)
+		m.ActionForeground = append(m.ActionForeground, a.Foreground)
+		m.ActionDestructive = append(m.ActionDestructive, a.Destructive)
+	}
+	b.call(m, nil)
 }
 
 func (b *Backend) RemoveNotification(id string) {

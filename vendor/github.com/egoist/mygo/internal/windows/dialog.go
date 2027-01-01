@@ -33,19 +33,20 @@ var (
 
 // IFileDialog (IModalWindow) and IFileOpenDialog vtable indices.
 const (
-	fdShow             = 3
-	fdSetFileTypes     = 4
-	fdAdvise           = 7
-	fdUnadvise         = 8
-	fdSetOptions       = 9
-	fdGetOptions       = 10
-	fdSetFolder        = 12
-	fdSetFileName      = 15
-	fdSetTitle         = 17
-	fdSetOkButtonLabel = 18
-	fdSetFileNameLabel = 19
-	fdGetResult        = 20
-	fodGetResults      = 27
+	fdShow                = 3
+	fdSetFileTypes        = 4
+	fdAdvise              = 7
+	fdUnadvise            = 8
+	fdSetOptions          = 9
+	fdGetOptions          = 10
+	fdSetFolder           = 12
+	fdSetFileName         = 15
+	fdSetTitle            = 17
+	fdSetOkButtonLabel    = 18
+	fdSetFileNameLabel    = 19
+	fdGetResult           = 20
+	fdSetDefaultExtension = 22
+	fodGetResults         = 27
 
 	siGetDisplayName = 5
 	siaGetCount      = 7
@@ -284,7 +285,9 @@ func (d dialogs) ShowSaveDialog(parent platform.Window, o *platform.SaveDialogOp
 	if o.ShowHiddenFiles {
 		opts |= fosForceShowHidden
 	}
-	setupFileDialog(dlg, dialogOptions(dlg)|opts, o.Title, o.ButtonLabel, o.NameFieldLabel, o.DefaultPath, o.Filters)
+	if ext := setupFileDialog(dlg, dialogOptions(dlg)|opts, o.Title, o.ButtonLabel, o.NameFieldLabel, o.DefaultPath, o.Filters); ext != "" {
+		comCall(dlg, fdSetDefaultExtension, uintptr(unsafe.Pointer(u16(ext))))
+	}
 	if failed(comCall(dlg, fdShow, ownerOf(parent))) {
 		cb("", nil)
 		return
@@ -315,8 +318,9 @@ func dialogOptions(dlg uintptr) uint32 {
 }
 
 // setupFileDialog sets a dialog's options (all of them: start from
-// dialogOptions), its labels, folder and filters.
-func setupFileDialog(dlg uintptr, opts uint32, title, button, nameLabel, defaultPath string, filters []platform.FileFilter) {
+// dialogOptions), its labels, folder and filters. It returns the default
+// extension for the initial filter, without a leading dot.
+func setupFileDialog(dlg uintptr, opts uint32, title, button, nameLabel, defaultPath string, filters []platform.FileFilter) string {
 	comCall(dlg, fdSetOptions, uintptr(opts))
 	if title != "" {
 		comCall(dlg, fdSetTitle, uintptr(unsafe.Pointer(u16(title))))
@@ -341,18 +345,29 @@ func setupFileDialog(dlg uintptr, opts uint32, title, button, nameLabel, default
 			comCall(dlg, fdSetFileName, uintptr(unsafe.Pointer(u16(name))))
 		}
 	}
-	// COMDLG_FILTERSPEC {pszName, pszSpec} pairs; the strings stay alive
-	// in specs until the call returns.
-	type filterSpec struct{ Name, Spec *uint16 }
-	var specs []filterSpec
+	specs, ext := fileDialogFilters(filters)
+	if len(specs) > 0 {
+		comCall(dlg, fdSetFileTypes, uintptr(len(specs)), uintptr(unsafe.Pointer(&specs[0])))
+	}
+	return ext
+}
+
+// COMDLG_FILTERSPEC {pszName, pszSpec} pairs; the strings stay alive in
+// specs until SetFileTypes returns.
+type filterSpec struct{ Name, Spec *uint16 }
+
+func fileDialogFilters(filters []platform.FileFilter) (specs []filterSpec, defaultExt string) {
 	var types *mimeTypes
 	for _, f := range filters {
 		var patterns []string
 		for _, e := range f.Extensions {
-			if e == "*" {
+			switch e {
+			case "*", "*.*":
 				patterns = append(patterns, "*.*")
-			} else {
-				patterns = append(patterns, "*."+strings.TrimPrefix(e, "."))
+			default:
+				if ext := strings.TrimPrefix(strings.TrimPrefix(e, "*."), "."); ext != "" {
+					patterns = append(patterns, "*."+ext)
+				}
 			}
 		}
 		if len(f.MIMETypes) > 0 && types == nil {
@@ -365,13 +380,20 @@ func setupFileDialog(dlg uintptr, opts uint32, title, button, nameLabel, default
 				}
 			}
 		}
-		if len(patterns) > 0 {
-			specs = append(specs, filterSpec{u16(f.Name), u16(strings.Join(patterns, ";"))})
+		if len(patterns) == 0 {
+			continue
 		}
+		if len(specs) == 0 && !slices.Contains(patterns, "*.*") {
+			for _, p := range patterns {
+				if ext := strings.TrimPrefix(p, "*."); ext != "" && !strings.ContainsAny(ext, "*?") {
+					defaultExt = ext
+					break
+				}
+			}
+		}
+		specs = append(specs, filterSpec{u16(f.Name), u16(strings.Join(patterns, ";"))})
 	}
-	if len(specs) > 0 {
-		comCall(dlg, fdSetFileTypes, uintptr(len(specs)), uintptr(unsafe.Pointer(&specs[0])))
-	}
+	return specs, defaultExt
 }
 
 func itemPath(item uintptr) string {
@@ -383,12 +405,21 @@ func itemPath(item uintptr) string {
 }
 
 func (d dialogs) ShowMessageBox(parent platform.Window, o *platform.MessageBoxOptions, cb func(platform.MessageBoxResult, error)) {
-	cb(d.b.messageBox(ownerOf(parent), o), nil)
+	res, err := d.b.showMessageBox(ownerOf(parent), o)
+	cb(res, err)
 }
 
 var (
-	taskDialogOnce sync.Once
-	taskDialogProc uintptr
+	taskDialogOnce   sync.Once
+	taskDialogProc   uintptr
+	taskDialogLoader = func() uintptr {
+		taskDialogOnce.Do(func() { taskDialogProc = commonControl("TaskDialogIndirect") })
+		return taskDialogProc
+	}
+	messageBoxW = func(owner uintptr, text, title string, style uintptr) int {
+		r, _, _ := procMessageBoxW.Call(owner, uintptr(unsafe.Pointer(u16(text))), uintptr(unsafe.Pointer(u16(title))), style)
+		return int(r)
+	}
 )
 
 // Task dialog constants (commctrl.h).
@@ -400,24 +431,28 @@ const (
 	tdWarningIcon               = 0xFFFF
 	tdErrorIcon                 = 0xFFFE
 	tdInformationIcon           = 0xFFFD
-	idCancel                    = 2
 	firstButtonID               = 100
 )
 
 // messageBox shows a task dialog, or a plain message box where task
 // dialogs are unavailable, and blocks until it is answered.
 func (b *Backend) messageBox(owner uintptr, o *platform.MessageBoxOptions) platform.MessageBoxResult {
-	taskDialogOnce.Do(func() { taskDialogProc = commonControl("TaskDialogIndirect") })
+	res, _ := b.showMessageBox(owner, o)
+	return res
+}
+
+func (b *Backend) showMessageBox(owner uintptr, o *platform.MessageBoxOptions) (platform.MessageBoxResult, error) {
 	buttons := o.Buttons
 	if len(buttons) == 0 {
-		buttons = []string{"OK"}
-	}
-	if taskDialogProc == 0 {
-		return legacyMessageBox(owner, o, buttons)
+		buttons = []string{platform.CurrentTexts().OK}
 	}
 	title := o.Title
 	if title == "" {
 		title = b.name
+	}
+	proc := taskDialogLoader()
+	if proc == 0 {
+		return legacyMessageBox(owner, title, o, buttons)
 	}
 	message, detail := o.Message, o.Detail
 	// Keep every string alive until TaskDialogIndirect returns.
@@ -474,7 +509,7 @@ func (b *Backend) messageBox(owner uintptr, o *platform.MessageBoxOptions) platf
 
 	var pressed, radio int32
 	var checked int32
-	r := taskDialogIndirect(uintptr(unsafe.Pointer(&cfg[0])), uintptr(unsafe.Pointer(&pressed)), uintptr(unsafe.Pointer(&radio)), uintptr(unsafe.Pointer(&checked)))
+	r := taskDialogIndirect(proc, uintptr(unsafe.Pointer(&cfg[0])), uintptr(unsafe.Pointer(&pressed)), uintptr(unsafe.Pointer(&radio)), uintptr(unsafe.Pointer(&checked)))
 	runtime.KeepAlive(strs)
 	runtime.KeepAlive(btns)
 	runtime.KeepAlive(verification)
@@ -482,7 +517,7 @@ func (b *Backend) messageBox(owner uintptr, o *platform.MessageBoxOptions) platf
 	if !failed(r) && pressed >= firstButtonID && int(pressed-firstButtonID) < len(buttons) {
 		res.Response = int(pressed - firstButtonID)
 	}
-	return res
+	return res, nil
 }
 
 // taskDialogIndirect calls TaskDialogIndirect. The dialog runs a modal loop
@@ -491,25 +526,21 @@ func (b *Backend) messageBox(owner uintptr, o *platform.MessageBoxOptions) platf
 // the heap (go:uintptrescapes).
 //
 //go:uintptrescapes
-func taskDialogIndirect(cfg, pressed, radio, checked uintptr) uintptr {
-	r, _, _ := syscall.SyscallN(taskDialogProc, cfg, pressed, radio, checked)
+func taskDialogIndirect(proc, cfg, pressed, radio, checked uintptr) uintptr {
+	r, _, _ := syscall.SyscallN(proc, cfg, pressed, radio, checked)
 	return r
 }
 
-func legacyMessageBox(owner uintptr, o *platform.MessageBoxOptions, buttons []string) platform.MessageBoxResult {
+func legacyMessageBox(owner uintptr, title string, o *platform.MessageBoxOptions, buttons []string) (platform.MessageBoxResult, error) {
+	if !legacyMessageBoxSupported(o, buttons) {
+		return platform.MessageBoxResult{Response: o.CancelID}, platform.ErrUnsupported
+	}
 	const (
-		mbOK, mbOKCancel, mbYesNoCancel = 0x0, 0x1, 0x3
-		mbIconError, mbIconWarning      = 0x10, 0x30
-		mbIconInformation               = 0x40
-		idOK, idYes, idNo               = 1, 6, 7
+		mbOK                       = 0x0
+		mbIconError, mbIconWarning = 0x10, 0x30
+		mbIconInformation          = 0x40
 	)
 	style := uintptr(mbOK)
-	switch len(buttons) {
-	case 2:
-		style = mbOKCancel
-	case 3:
-		style = mbYesNoCancel
-	}
 	switch o.Type {
 	case "error":
 		style |= mbIconError
@@ -522,17 +553,16 @@ func legacyMessageBox(owner uintptr, o *platform.MessageBoxOptions, buttons []st
 	if o.Detail != "" {
 		text += "\n\n" + o.Detail
 	}
-	r, _, _ := procMessageBoxW.Call(owner, uintptr(unsafe.Pointer(u16(text))), uintptr(unsafe.Pointer(u16(o.Title))), style)
-	res := platform.MessageBoxResult{Response: o.CancelID}
-	switch int(r) {
-	case idOK, idYes:
-		res.Response = 0
-	case idNo:
-		res.Response = 1
-	case idCancel:
-		if len(buttons) >= 2 {
-			res.Response = len(buttons) - 1
-		}
-	}
-	return res
+	messageBoxW(owner, text, title, style)
+	return platform.MessageBoxResult{Response: 0}, nil
+}
+
+func legacyMessageBoxSupported(o *platform.MessageBoxOptions, buttons []string) bool {
+	return len(buttons) == 1 &&
+		buttons[0] == platform.CurrentTexts().OK &&
+		o.DefaultID == 0 &&
+		o.CancelID == 0 &&
+		o.CheckboxLabel == "" &&
+		!o.CheckboxChecked &&
+		len(o.DestructiveIDs) == 0
 }

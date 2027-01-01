@@ -104,13 +104,16 @@ type Player struct {
 	selectedSkipped bool // the listener explicitly selected a skipped track
 	err             string
 	gen             int    // counts loads, to drop the results of stale ones
+	playEpoch       uint64 // counts distinct play occurrences (loads, repeat-one loops, restarts)
+	keepPlayEpoch   bool
 	playRequest     uint64 // pending queue selection, independent of the current stream
 	trackCtx        context.Context
 	cancelTrack     context.CancelFunc
 
-	lyrics       []lyrics.Line
-	lyricsLoaded bool
-	instrumental bool
+	lyricState
+	prefetchLyrics bool
+	currentLyrics  *lyricRequest
+	nextLyrics     *lyricRequest
 
 	// pending holds a seek asked for while the track loads.
 	pending time.Duration
@@ -216,12 +219,14 @@ func (p *Player) SuspendForCacheMove() (wait func(context.Context), resume func(
 		}
 		p.shuffle, p.repeat = sess.Shuffle, sess.Repeat%3
 		p.radio = sess.Radio
+		p.keepPlayEpoch = true
 		p.loadSkipping(sess.At, 0, wasPlaying, time.Duration(sess.Position)*time.Millisecond, selectedSkipped)
 	}
 }
 
 // sync shows the system, and Changed, where playback is.
 func (p *Player) sync() {
+	p.syncNextLyrics()
 	if p.Changed != nil {
 		defer p.Changed()
 	}
@@ -263,6 +268,7 @@ func (p *Player) ended() {
 		return
 	}
 	if p.repeat == RepeatOne && p.canAutoPlay(p.track) {
+		p.playEpoch++
 		p.out.Seek(0)
 		p.out.Play()
 		p.sync()
@@ -420,7 +426,7 @@ func (p *Player) Remove(i int) {
 		p.at = -1
 		p.track = nil
 		p.loading, p.playing, p.err = false, false, ""
-		p.lyrics, p.lyricsLoaded, p.instrumental = nil, false, false
+		p.lyricState = lyricState{}
 		p.pending = 0
 		p.sync()
 		return
@@ -477,6 +483,7 @@ func (p *Player) RadioFrom(name string, tracks []qqmusic.Track, feed func(got fu
 	p.appendTracks(tracks)
 	p.radio, p.feed = name, feed
 	p.refill()
+	p.syncNextLyrics()
 }
 
 // AttachRadio makes the queue the radio name's, which feed goes on with,
@@ -486,6 +493,7 @@ func (p *Player) AttachRadio(name string, feed func(got func([]qqmusic.Track))) 
 	p.indexRadioQueue()
 	p.radio, p.feed = name, feed
 	p.refill()
+	p.syncNextLyrics()
 }
 
 // EndRadio stops the radio playing: the song playing plays on, but the
@@ -524,6 +532,9 @@ func (p *Player) endRadio() {
 // Radio returns the name of the radio playing, or "".
 func (p *Player) Radio() string { return p.radio }
 
+// RadioContains reports whether a refill would skip this song as a duplicate.
+func (p *Player) RadioContains(id int64) bool { return p.radioIDs[id] != 0 }
+
 // refill asks the radio for more once the queue is near its end.
 func (p *Player) refill() {
 	if p.feed == nil || p.feeding {
@@ -542,6 +553,7 @@ func (p *Player) refill() {
 		p.feeding = false
 		p.appendTracks(more)
 		if !p.awaiting {
+			p.syncNextLyrics()
 			return
 		}
 		if at := p.automaticAt(p.at, 1, false); at >= 0 {
@@ -573,7 +585,7 @@ func (p *Player) indexRadioQueue() {
 func (p *Player) appendTracks(tracks []qqmusic.Track) {
 	added := false
 	for _, t := range tracks {
-		if p.radioIDs[t.ID] == 0 {
+		if !p.RadioContains(t.ID) {
 			p.radioIDs[t.ID] = 1
 			p.order = append(p.order, len(p.queue))
 			p.queue = append(p.queue, t)
@@ -610,6 +622,7 @@ func (p *Player) ToggleShuffle() {
 		}
 		p.markQueueChanged()
 	}
+	p.syncNextLyrics()
 	if p.Changed != nil {
 		p.Changed()
 	}
@@ -617,6 +630,7 @@ func (p *Player) ToggleShuffle() {
 
 func (p *Player) CycleRepeat() {
 	p.repeat = (p.repeat + 1) % 3
+	p.syncNextLyrics()
 	if p.Changed != nil {
 		p.Changed()
 	}
@@ -630,6 +644,10 @@ func (p *Player) Queue() []qqmusic.Track { return p.queue }
 
 // QueueVersion increments whenever the queue contents or play order change.
 func (p *Player) QueueVersion() uint64 { return p.queueVersion }
+
+// PlayEpoch increments whenever a distinct playback occurrence begins,
+// including new loads, repeat-one loops, and restarts from the end of a track.
+func (p *Player) PlayEpoch() uint64 { return p.playEpoch }
 
 func (p *Player) markQueueChanged() {
 	p.queueVersion++
@@ -837,6 +855,7 @@ func (p *Player) resume(out *audio.Player) {
 		return
 	}
 	if duration := out.Duration(); duration > 0 && !out.Buffering() && out.Position() >= duration-time.Second {
+		p.playEpoch++
 		out.Seek(0)
 	}
 	out.Play()
@@ -1030,6 +1049,14 @@ func (p *Player) stop() {
 }
 
 func (p *Player) cancelTrackTasks() {
+	if p.currentLyrics != nil {
+		p.currentLyrics.cancel()
+		p.currentLyrics = nil
+	}
+	if p.nextLyrics != nil {
+		p.nextLyrics.cancel()
+		p.nextLyrics = nil
+	}
 	if p.cancelTrack != nil {
 		p.cancelTrack()
 		p.cancelTrack, p.trackCtx = nil, nil
@@ -1048,19 +1075,30 @@ func (p *Player) loadSelected(at int) {
 // loadSkipping loads the track at order[at], to play or not, from from,
 // skipping those that cannot play: skipped of them so far.
 func (p *Player) loadSkipping(at, skipped int, play bool, from time.Duration, selectedSkipped bool) {
+	t := p.queue[p.order[at]]
+	// Take the matching request before stop cancels work for the old track.
+	var prefetched *lyricRequest
+	if req := p.nextLyrics; req != nil && req.id == t.ID && !req.failed {
+		prefetched, p.nextLyrics = req, nil
+	}
 	p.stop()
 	trackCtx, cancelTrack := context.WithCancel(context.Background())
 	p.trackCtx, p.cancelTrack = trackCtx, cancelTrack
 	p.gen++
+	if !p.keepPlayEpoch {
+		p.playEpoch++
+	}
+	p.keepPlayEpoch = false
 	gen := p.gen
 	p.at = at
-	t := p.queue[p.order[at]]
 	p.track = &t
 	p.selectedSkipped = selectedSkipped
 	p.loading, p.playing, p.err = true, play, ""
 	p.awaiting = false
-	p.lyrics, p.lyricsLoaded = nil, false
-	p.instrumental = false
+	p.currentLyrics, p.lyricState = prefetched, lyricState{}
+	if prefetched != nil {
+		p.lyricState = prefetched.state
+	}
 	p.pending = from
 	p.announce(&t, nil)
 	// Surface the playback intent while the stream is still loading.
@@ -1074,7 +1112,6 @@ func (p *Player) loadSkipping(at, skipped int, play bool, from time.Duration, se
 
 	cache := p.Cache
 	offlineCover := p.OfflineCover
-	offlineLyrics := p.OfflineLyrics
 	coverURL := qqmusic.Sized(t.Album.PicURL, 600)
 	if coverURL != "" {
 		if _, _, local := localmusic.ParseLocalCoverURL(coverURL); local {
@@ -1133,52 +1170,9 @@ func (p *Player) loadSkipping(at, skipped int, play bool, from time.Duration, se
 		}()
 	}
 
-	lyricsForTrack := songLyrics
-	localLyrics := p.LocalLyrics
-	go func() {
-		var lrc, trans, timed string
-		var err error
-		offline := false
-		if t.ID > 0 && offlineLyrics != nil {
-			if gotLRC, gotTrans, gotTimed, ok := offlineLyrics(t.ID); ok {
-				lrc, trans, timed = gotLRC, gotTrans, gotTimed
-				offline = true
-			}
-		}
-		if t.ID < 0 {
-			if localLyrics != nil {
-				var ok bool
-				lrc, trans, timed, ok = localLyrics(trackCtx, t)
-				if !ok {
-					lrc, trans, timed = "", "", ""
-				}
-			}
-		} else if offline {
-			// Downloaded lyrics need neither the playback cache nor the network.
-		} else if cached, ok := cache.LookupLyrics(t.ID); ok {
-			lrc, trans, timed = cached.LRC, cached.Translation, cached.Timed
-		} else {
-			lrc, trans, timed, err = lyricsForTrack(trackCtx, t.ID)
-			if err == nil && trackCtx.Err() == nil {
-				cache.KeepLyrics(t.ID, lrc, trans, timed)
-			}
-		}
-		if trackCtx.Err() != nil {
-			return
-		}
-		var lines []lyrics.Line
-		if err == nil {
-			lines = lyrics.Build(lrc, trans, timed)
-		}
-		instrumental := err == nil && len(lines) == 0 && lyrics.IsInstrumental(lrc)
-		p.post(func() {
-			if trackCtx.Err() == nil && gen == p.gen {
-				p.lyrics = lines
-				p.lyricsLoaded = true
-				p.instrumental = instrumental
-			}
-		})
-	}()
+	if p.currentLyrics == nil {
+		p.currentLyrics = p.requestLyrics(t)
+	}
 	level := "exhigh"
 	if p.Quality != nil {
 		level = p.Quality()

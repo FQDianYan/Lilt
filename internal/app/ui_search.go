@@ -538,7 +538,6 @@ func (a *app) searchPage() {
 			a.mobileSearchSuggestions()
 			return
 		}
-		a.mobileSearchTabs()
 		a.searchBody()
 		return
 	}
@@ -560,7 +559,7 @@ func (a *app) searchDesktopPage() {
 		ui.DynamicOn(func() searchBodyKey {
 			r := a.route
 			return searchBodyKey{
-				rev:          a.viewRevision(),
+				rev:          a.pageRevision(),
 				query:        r.query,
 				kind:         r.kind,
 				size:         c.Size().Get(),

@@ -250,10 +250,19 @@ func (e *engine) popLayer(l *layer) {
 		// Its elements go to their Exit in a layer of their own, in its
 		// place, which takes no input; l can open again meanwhile.
 		// It keeps the side it was on, which its pose grows from, and
-		// the theme it showed in.
+		// the theme, the direction and the language it showed in.
 		if e.themed {
 			if t := e.scopedTheme(root); t != nil {
-				e.x(root).theme = t
+				e.x(root).moreOf().theme = t
+			}
+		}
+		if by := e.directedBy(root); by != 0 && by != root {
+			e.x(root).dir = e.ext[by].dir
+			e.dirs++
+		}
+		if e.langs && e.x(root).acc.lang == "" {
+			if lang := e.openerLang(root); lang != "" {
+				e.x(root).accOf().lang = lang
 			}
 		}
 		if !l.open && i >= 0 {
@@ -419,7 +428,7 @@ func (e *engine) layoutLayer(l *layer) {
 	var x, y float32
 	// Right to left, a layer below or above what opens it starts at its
 	// right, as a context menu opens to the left of the pointer.
-	rtl := e.rtlAt(l.anchor)
+	rtl := e.rtlAt(e.openedFrom(l.root))
 	along := func(start, size, length, room float32, mirror bool) float32 {
 		var v float32
 		align := l.place.Align
@@ -551,7 +560,15 @@ func (e *engine) anchorRect(l *layer) (Rect, bool) {
 			l.gone = true
 			if l.dismiss != nil {
 				dismiss := l.dismiss
-				e.host.post(func() { e.handle(dismiss) })
+				e.host.post(func() {
+					if l.open && !l.gone {
+						// It closed meanwhile and opened again, by another
+						// anchor, as the tip of the row a list scrolled
+						// under the pointer.
+						return
+					}
+					e.handle(dismiss)
+				})
 			}
 		}
 	}
@@ -746,13 +763,21 @@ func (e *engine) escapeLayer() bool {
 // the paragraph's links), and those of the other layers above after them
 // all.
 func (e *engine) focusOrder() []nodeID {
-	var order []nodeID
-	from, start := e.root, 0
+	order, _, _, _ := e.focusOrderSpan(0)
+	return order
+}
+
+// focusOrderSpan returns the nodes the Tab key goes through, in order
+// (as focusOrder), and when skip != 0 excludes skip itself and returns
+// the [start, end) range of order occupied by skip's descendants and
+// whether skip was visited in the active focus scope.
+func (e *engine) focusOrderSpan(skip nodeID) (order []nodeID, start, end int, found bool) {
+	from, layerStart := e.root, 0
 	if m := e.topModal(); m >= 0 {
-		from, start = e.layers[m].root, m+1
+		from, layerStart = e.layers[m].root, m+1
 	}
 	var anchored map[nodeID][]nodeID
-	for _, l := range e.layers[start:] {
+	for _, l := range e.layers[layerStart:] {
 		if l.anchor != 0 && l.flags&(layerNoInput|layerNoTab) == 0 {
 			if anchored == nil {
 				anchored = map[nodeID][]nodeID{}
@@ -777,23 +802,56 @@ func (e *engine) focusOrder() []nodeID {
 		if e.style(id).Invisible {
 			return
 		}
-		if n.flags&(flagFocusable|flagTextInput) != 0 && e.shown(id) && (id == e.focused || e.skipTab == nil || !e.skipTab(id)) {
+		if skip != 0 && id == skip {
+			start, found = len(order), true
+		}
+		if id != skip && n.flags&(flagFocusable|flagTextInput) != 0 && e.shown(id) && (id == e.focused || e.skipTab == nil || !e.skipTab(id)) {
 			order = append(order, id)
 		}
-		for c := n.first; c != 0; c = e.n(c).next {
-			walk(c)
-		}
+		e.eachChildInOrder(id, walk)
 		for _, r := range anchored[id] {
 			walk(r)
 		}
+		if skip != 0 && id == skip {
+			end = len(order)
+		}
 	}
 	walk(from)
-	for _, l := range e.layers[start:] {
+	for _, l := range e.layers[layerStart:] {
 		if l.anchor == 0 && l.flags&(layerNoInput|layerNoTab) == 0 {
 			walk(l.root)
 		}
 	}
-	return order
+	return order, start, end, found
+}
+
+// pinnedHeader is a list whose header pinned at the top is linked after
+// its rows, to paint over them (virtual.tabPinned).
+type pinnedHeader interface{ tabPinned() (pinned, next nodeID) }
+
+// eachChildInOrder calls fn with the children of id in the order Tab and
+// focus groups go through them: tree order, but a list's pinned header
+// comes where it stands among its rows.
+func (e *engine) eachChildInOrder(id nodeID, fn func(nodeID)) {
+	var pinned, next nodeID
+	if x := e.ext[id]; x != nil {
+		if p, ok := x.scroll.virt.(pinnedHeader); ok {
+			pinned, next = p.tabPinned()
+		}
+	}
+	walked := pinned == 0
+	for c := e.n(id).first; c != 0; c = e.n(c).next {
+		if c == next && !walked {
+			fn(pinned)
+			walked = true
+		}
+		if c != pinned {
+			fn(c)
+		} else if !walked {
+			fn(c)
+			walked = true
+		}
+	}
 }
 
 // shortcutHeld reports whether a window shortcut must wait because its

@@ -2,6 +2,7 @@ package app
 
 import (
 	"math"
+	"strings"
 	"time"
 
 	"github.com/egoist/mygo/plugins/glass"
@@ -16,7 +17,9 @@ var playerSpring = ui.Animation{Spring: ui.SpringOptions{Duration: 380 * time.Mi
 const mobileBackdropFade = 600 * time.Millisecond
 
 const (
-	mobileLyricsTopPad = 56
+	mobileLyricsTopPad       = 56
+	mobileLyricLetterSpacing = -0.4
+	mobileInactiveLyricScale = 0.93
 )
 
 type lyricRowMetrics struct {
@@ -66,6 +69,7 @@ func mobileLyricLineOpacity(i, cur int) float32 {
 
 func (a *app) mobileLyricsAppearance(hasTranslation bool, lang, font string) linesStyle {
 	st := mobileLyricsStyle(hasTranslation)
+	st.translationWeight = 600
 	st.font = a.originalLyricsFont(lang, font)
 	st.translationFont = font
 	st.lang = lang
@@ -433,11 +437,54 @@ func (a *app) mobilePlayer(mode *ui.Signal[int], reveal *ui.Animated) {
 	})
 }
 
-// mobileRadioChip names the radio playing above the track, and leaves it on tap.
+// mobileRadioChip names the radio playing above the track. FM splits the glass
+// capsule into a mode switcher and an exit button; heart mode leaves on tap.
 func (a *app) mobileRadioChip(name string) {
-	icon, label, exit := iconRadio, "电台", "退出电台"
+	if strings.HasPrefix(name, "fm:") {
+		pill := ui.Row().Key("radio-chip-bar").Style(
+			s.Height(30), s.Radius(999), s.Align(s.Center), s.AlignSelf(s.Center),
+			s.Margin(0, 0, 6, 0), s.Overflow(s.Clip),
+			s.Shadow(s.BoxShadow{Y: 2, Blur: 10, Spread: -3, Color: radixInk.Alpha(0.12)}),
+		).Material(glass.Blur{Radius: 22})
+		pill.Draw(func(p *ui.Painter, r ui.Rect) {
+			radius := r.H / 2
+			p.FillGradient(r, ui.LinearGradient{Angle: 180, Stops: []ui.GradientStop{
+				{Color: white.Alpha(0.16), At: 0},
+				{Color: white.Alpha(0.08), At: 1},
+			}}, radius)
+			p.Border(r, white.Alpha(0.16), 0.5, radius)
+		})
+		pill.Children(func() {
+			ui.ButtonBase().Key("radio-switch").Label("切换电台模式").Style(
+				s.Height(30), s.Padding(0, 9, 0, 12), s.Gap(5), s.Align(s.Center),
+				s.Radius(999, 0, 0, 999), s.TextColor(white),
+				s.Pressed(s.Background(white.Alpha(0.14))),
+				ui.Animate(&ui.Transition{Animation: ui.Snappy, Colors: true}),
+			).OnClick(a.action(a.mobileOpenFMChoices)).Children(func() {
+				ui.Icon(iconRadio).Style(s.Width(12), s.Height(12), s.NoShrink(true), s.TextColor(white.Alpha(0.86)))
+				ui.Text(func() string {
+					a.viewRevision()
+					if pending, ok := a.fmPendingScene(); ok {
+						return "调频中 · " + pending.Name
+					}
+					return radioLabel(name)
+				}).Style(s.FontSize(11.5), s.FontWeight(600), s.LetterSpacing(0.25), s.SingleLine(true), s.MaxWidth(210), s.Ellipsis("…"), s.TextColor(white.Alpha(0.94)))
+				ui.Icon(iconDown).Style(s.Width(11), s.Height(11), s.NoShrink(true), s.TextColor(white.Alpha(0.74)))
+			})
+			ui.Box().Style(s.Width(1), s.Height(12), s.Background(white.Alpha(0.18)))
+			ui.ButtonBase().Key("radio-chip").Label("退出电台").Tooltip("退出电台").Style(
+				s.Width(32), s.Height(30), s.Padding(0, 2, 0, 0), s.Align(s.Center), s.Justify(s.Center),
+				s.Radius(0, 999, 999, 0), s.Pressed(s.Background(white.Alpha(0.16))),
+				ui.Animate(&ui.Transition{Animation: ui.Snappy, Colors: true}),
+			).OnClick(a.action(a.exitRadio)).Children(func() {
+				ui.Icon(iconX).Style(s.Width(10), s.Height(10), s.TextColor(white.Alpha(0.76)))
+			})
+		})
+		return
+	}
+	icon, label, exit := iconRadio, radioLabel(name), "退出电台"
 	if name == heartRadio {
-		icon, label, exit = iconHeartFill, "心动模式", "退出心动模式"
+		icon, exit = iconHeartFill, "退出心动模式"
 	}
 	pressed := ui.NewSignal(false)
 	chip := ui.ButtonBase().Key("radio-chip").Label(exit).Tooltip(exit).Style(
@@ -811,7 +858,7 @@ func (a *app) mobileTransport(m *mobileTrackMotion, mode *ui.Signal[int], spacin
 		bar.Style(s.HitSlopY(9)).Draggable(nil, ui.DraggableOptions{Bounds: &ui.Rect{}, Rigid: true})
 		ui.Row().Style(s.Justify(s.SpaceBetween), s.TextColor(white.Alpha(.8)), s.FontSize(12), s.FontFeatures("tnum")).Children(func() {
 			ui.Text(func() string { return clock(position()) })
-			ui.Text(func() string { a.viewRevision(); return "−" + clock(max(0, pl.Duration()-position())) })
+			ui.Text(func() string { a.viewRevision(); return clock(pl.Duration()) })
 		})
 		ui.Row().Style(s.Height(func() float32 { return lerp(min(120, max(72, c.Size().Get().Height*.14)), 72, spacing()) }), s.Align(s.Center), s.Justify(s.Center), s.Gap(32)).Children(func() {
 			iconButton(iconPrev, 30, white, "上一首", mediaSurface).Style(s.Width(56), s.Height(56)).OnClick(m.prev)
